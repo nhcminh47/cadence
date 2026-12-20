@@ -1,3 +1,4 @@
+import { isFindingReason, type FindingReason } from '../src/shared/failureReasons.ts';
 import fs from 'node:fs';
 import { estimateRunCost, parseCostPriceTable, type PriceEntry } from './costPricing.ts';
 import { createSupabaseEpicReportSource } from './supabaseEpicReports.ts';
@@ -70,6 +71,7 @@ export interface SprintPatch {
 }
 
 export interface FindingInput {
+  reason?: FindingReason;
   severity: FindingSeverity;
   title: string;
   detail: string;
@@ -253,6 +255,7 @@ const toFinding = (r: Row): ReviewFinding => ({
   severity: r.severity,
   title: r.title,
   detail: r.detail ?? '',
+  ...(isFindingReason(r.reason) ? { reason: r.reason } : {}),
   file: r.file ?? '',
   line: r.line ?? null,
   evidence: r.evidence ?? '',
@@ -956,6 +959,8 @@ export class WorkspaceStore {
             evidence: f.evidence,
             state: f.state,
             spun_off_task_id: f.spunOffTaskId,
+            reason: f.reason ?? null,
+            reason_source: f.reason ? 'reviewer' : null,
             position,
           }))
         ),

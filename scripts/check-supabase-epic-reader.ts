@@ -22,7 +22,7 @@ const tables: Record<string, Record<string, unknown>[]> = {
     at: '2026-12-05T00:00:00Z', story_points: 2, parent_id: '1',
   }],
   task_reviews: [{ id: 'rev', project_id: projectId, task_id: '2', verdict: 'fail', created_at: '2026-12-04T00:00:00Z',
-    review_findings: [{ reason: 'unit-test' }, { reason: null }] }],
+    review_findings: [{ reason: 'test-missing' }, { reason: null }] }],
   cadence_history_coverage: [{ id: true, observed_from: '2026-12-01T00:00:00.000Z' }],
   run_tasks: [
     { run_id: 'a', task_id: '2', share: '1', basis: 'exact' },
@@ -60,7 +60,7 @@ const { reports: [report], overhead } = await loadEpicReports(createSupabaseEpic
 assert.equal(report.points.total, 4);
 assert.equal(report.spent.tokens, 70);
 assert.equal(report.spent.estimated.tokens, 70);
-assert.equal(report.failures[0]?.reason, 'unit-test');
+assert.equal(report.failures[0]?.reason, 'test-missing');
 assert.equal(report.deliveries?.at(-1)?.delivered, 2);
 assert.equal(overhead.runs, 1);
 assert.equal(overhead.tokens, 70);

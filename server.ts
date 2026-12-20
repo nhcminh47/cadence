@@ -1,3 +1,4 @@
+import { FINDING_REASON_IDS, isFindingReason } from './src/shared/failureReasons.ts';
 import { loadEpicReports } from './server/epicReport.ts';
 import { createRoleBots, NUDGE_ROLES, type NudgeRole } from './server/roleBots.ts';
 import { LOCKER_KINDS, LOCKER_ROLES, LockerError, LockerStore, MAX_LOCKER_BODY, lockerFiles } from './server/lockers.ts';
@@ -311,6 +312,9 @@ function parseFinding(value: unknown, index: number): FindingInput & { spinOff: 
   }
   const title = sanitizeString(f.title, 180);
   if (!title) throw new HttpError(400, `findings[${index}].title is required.`);
+  if (f.reason !== undefined && f.reason !== null && !isFindingReason(f.reason)) {
+    throw new HttpError(400, `findings[${index}].reason must be one of: ${FINDING_REASON_IDS.join(', ')}.`);
+  }
   const line = Number(f.line);
   return {
     severity: f.severity as FindingSeverity,
@@ -319,6 +323,7 @@ function parseFinding(value: unknown, index: number): FindingInput & { spinOff: 
     file: sanitizeString(f.file, 300),
     line: Number.isInteger(line) && line > 0 && line < 10_000_000 ? line : null,
     evidence: sanitizeString(f.evidence, 4000),
+    ...(isFindingReason(f.reason) ? { reason: f.reason } : {}),
     state: 'open',
     spunOffTaskId: null,
     spinOff: f.spinOff === true,

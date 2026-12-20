@@ -1,3 +1,4 @@
+import { reviewFindingReason } from '../src/shared/failureReasons.ts';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { isBotRole, isEpicState, isRunPhase, isTaskStatus } from '../src/shared/workflow.ts';
 import type {
@@ -148,8 +149,7 @@ export function createSupabaseEpicReportSource(
         if (r.verdict !== 'pass' && r.verdict !== 'fail') throw new Error('Invalid epic report review verdict');
         return {
           taskId: r.task_id, createdAt: r.created_at, verdict: r.verdict,
-          failureReasons: (r.review_findings ?? []).flatMap((f) => f.reason
-            ? [{ reason: f.reason, label: f.reason.replaceAll('-', ' ') }] : []),
+          failureReasons: (r.review_findings ?? []).map((f) => reviewFindingReason(f.reason)),
         };
       });
       return {
