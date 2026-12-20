@@ -164,6 +164,8 @@ export function buildN8nWorkflowJson(
           options: {},
         },
         id: 'trigger-dispatch-webhook',
+        // Required for n8n to preserve an explicit path when importing a JSON workflow.
+        webhookId: '264ac81a-ca17-4bf6-a9ef-003676f950d2',
         name: 'Cadence Dispatch Webhook',
         type: 'n8n-nodes-base.webhook',
         typeVersion: 2,

@@ -9,6 +9,7 @@
         "options": {}
       },
       "id": "trigger-dispatch-webhook",
+      "webhookId": "264ac81a-ca17-4bf6-a9ef-003676f950d2",
       "name": "Cadence Dispatch Webhook",
       "type": "n8n-nodes-base.webhook",
       "typeVersion": 2,

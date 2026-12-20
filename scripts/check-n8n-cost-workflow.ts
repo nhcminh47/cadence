@@ -6,6 +6,9 @@ const saved = JSON.parse(fs.readFileSync(new URL('../n8n-workflow.json', import.
 const generated = buildN8nWorkflowJson('http://localhost:3001');
 for (const workflow of [saved, generated]) {
   const nodes = workflow.nodes as { name: string; parameters: Record<string, unknown> }[];
+  const webhook = nodes[0] as typeof nodes[number] & { webhookId?: string };
+  assert.match(webhook.webhookId ?? '', /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/);
+  assert.equal(webhook.parameters.path, 'cadence-dispatch');
   const claim = nodes.find((n) => n.name === 'Claim Dispatched Task');
   const completion = nodes.find((n) => String(n.parameters.url ?? '').endsWith('/api/v1/webhooks/n8n'));
   const gate = nodes.find((n) => n.name === 'Has Claimed Task?');
