@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
+  BarChart3,
   FolderKanban,
   Gauge,
   KeyRound,
@@ -19,6 +20,7 @@ import { AgentPipelineHub } from './components/AgentPipelineHub.tsx';
 import { AgentUsageView } from './components/AgentUsageView.tsx';
 import { BacklogSprintsView } from './components/BacklogSprintsView.tsx';
 import { CreateTaskModal } from './components/CreateTaskModal.tsx';
+import { EpicCostView } from './components/EpicCostView.tsx';
 import { EpicDrawer } from './components/EpicDrawer.tsx';
 import { EpicsView } from './components/EpicsView.tsx';
 import { ProjectModal } from './components/ProjectModal.tsx';
@@ -27,11 +29,11 @@ import { ProjectsView } from './components/ProjectsView.tsx';
 import { SprintBoardView } from './components/SprintBoardView.tsx';
 import { TaskDrawer } from './components/TaskDrawer.tsx';
 import { VelocityView } from './components/VelocityView.tsx';
-import { setSessionToken, useWorkspaceRealtime, workspaceApi } from './lib/api.ts';
+import { epicReportApi, setSessionToken, useWorkspaceRealtime, workspaceApi } from './lib/api.ts';
 import type { Project, Task, TaskStatus, TaskType } from './shared/types.ts';
 import { DEFAULT_TASK_STATUS, isDelivered } from './shared/workflow.ts';
 
-type ViewId = 'projects' | 'board' | 'backlog' | 'epics' | 'velocity' | 'usage' | 'accounts' | 'agents';
+type ViewId = 'projects' | 'board' | 'backlog' | 'epics' | 'epic-cost' | 'velocity' | 'usage' | 'accounts' | 'agents';
 
 const SELECTED_PROJECT_STORAGE_KEY = 'cadence:selected-project';
 
@@ -48,6 +50,7 @@ const NAV_ITEMS: { id: ViewId; label: string; icon: typeof Kanban }[] = [
   { id: 'board', label: 'Active Sprint', icon: Kanban },
   { id: 'backlog', label: 'Backlog & Sprints', icon: ListTodo },
   { id: 'epics', label: 'Epics & Ideas', icon: Lightbulb },
+  { id: 'epic-cost', label: 'Epic Cost & Forecast', icon: BarChart3 },
   { id: 'velocity', label: 'Velocity & Insights', icon: Activity },
   { id: 'usage', label: 'Agent Usage', icon: Gauge },
   { id: 'accounts', label: 'Agent Accounts', icon: KeyRound },
@@ -66,6 +69,7 @@ export default function App() {
   const [passcodeInput, setPasscodeInput] = useState('');
   const [passcodeError, setPasscodeError] = useState<string | null>(null);
 
+  const [costEpicId, setCostEpicId] = useState<string | null>(null);
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
   const [selectedProjectId, setSelectedProjectId] = useState<string | null>(readStoredProjectId);
   const [projectModal, setProjectModal] = useState<{ project: Project | null } | null>(null);
@@ -216,6 +220,8 @@ export default function App() {
       </div>
     );
   }
+
+  useEffect(() => { setCostEpicId(null); }, [currentProjectId]);
 
   const currentNavLabel = NAV_ITEMS.find((n) => n.id === activeView)?.label ?? 'Workspace';
 
@@ -528,6 +534,11 @@ export default function App() {
                     setCreateModalState({ open: true, sprintId: null, status: DEFAULT_TASK_STATUS, type: 'epic' })
                   }
                 />
+              )}
+
+              {activeView === 'epic-cost' && currentProjectId && (
+                <EpicCostView api={epicReportApi} projectId={currentProjectId} epicId={costEpicId}
+                  onOpenEpic={setCostEpicId} onSelectTask={setSelectedTaskId} />
               )}
 
               {activeView === 'velocity' && projectData.velocity && (

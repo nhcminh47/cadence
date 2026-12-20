@@ -1,3 +1,4 @@
+import type { EpicReport, ProjectOverhead } from '../shared/epic-report.ts';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type {
   AccountJob,
@@ -45,6 +46,13 @@ async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
   }
   return data as T;
 }
+
+export const epicReportApi = {
+  list: (projectId: string) => apiFetch<{ reports: EpicReport[]; overhead: ProjectOverhead }>(
+    `/api/workspace/epic-reports?project=${encodeURIComponent(projectId)}`),
+  detail: (projectId: string, epicId: string) => apiFetch<EpicReport>(
+    `/api/workspace/epic-reports/${encodeURIComponent(epicId)}?project=${encodeURIComponent(projectId)}`),
+};
 
 export const workspaceApi = {
   getAuthStatus: () => apiFetch<{ passcodeRequired: boolean }>('/api/auth/status'),

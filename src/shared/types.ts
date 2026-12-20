@@ -1,3 +1,4 @@
+import type { FindingReason } from './failureReasons.ts';
 /** The seven workflow statuses, in order. Labels, owners and rules live in ./workflow.ts. */
 export type TaskStatus =
   | 'backlog'
@@ -167,6 +168,7 @@ export type FindingSeverity = 'low' | 'medium' | 'high' | 'urgent';
 export type FindingState = 'open' | 'fixed' | 'wont_fix' | 'spun_off';
 
 export interface ReviewFinding {
+  reason?: FindingReason;
   id: string;
   reviewId: string;
   taskId: string;

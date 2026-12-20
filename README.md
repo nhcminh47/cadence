@@ -259,6 +259,13 @@ Apply the Supabase migrations before deploying this version. Reimport the update
 that omitted the ID still work. Verify a disposable database with
 `psql <connection> -f scripts/check-agent-run-phases.sql`.
 
+### Epic cost and forecast
+
+**Epic Cost & Forecast** shows exact-linked Dev usage, separately lists unallocated project
+runs, and estimates delivery only after enough observed delivery days. Existing incomplete
+history is not reconstructed. Read the [cost attribution guide](docs/cost-attribution.md)
+before relying on these numbers. This feature does not block n8n claims on a budget.
+
 ## MCP server
 
 The dashboard also serves an [MCP](https://modelcontextprotocol.io) server at `/mcp` (Streamable HTTP, stateless), so agents such as Claude Code, Codex or n8n's MCP Client node can read and enter data. It uses the same Agent API Token as `/api/v1`: create one in **Agent & n8n Pipelines**, or set `AGENT_API_TOKEN`.
