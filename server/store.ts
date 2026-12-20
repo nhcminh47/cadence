@@ -1,3 +1,7 @@
+import fs from 'node:fs';
+import { estimateRunCost, parseCostPriceTable, type PriceEntry } from './costPricing.ts';
+import { createSupabaseEpicReportSource } from './supabaseEpicReports.ts';
+import type { EpicReportData } from './epicReport.ts';
 import crypto from 'node:crypto';
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import type {
@@ -427,6 +431,7 @@ function must(result: { data: unknown; error: { message: string; code?: string }
 // ---------------------------------------------------------------------------
 export class WorkspaceStore {
   private readonly db: SupabaseClient;
+  private prices: PriceEntry[] | undefined;
   private members: TeamMember[] = [];
 
   constructor(url: string, serviceRoleKey: string) {
@@ -872,7 +877,19 @@ export class WorkspaceStore {
   // ---- Agent run telemetry ----
   public async recordAgentRun(input: Omit<AgentRun, 'id'>): Promise<AgentRun> {
     const run: AgentRun = { ...input, id: shortId('run') };
-    const rows = must(await this.db.from('agent_runs').insert(fromAgentRun(run)).select('*'), 'Record agent run');
+    if (this.prices === undefined) {
+      this.prices = [];
+      const file = process.env.CADENCE_PRICES?.trim();
+      if (file) {
+        try {
+          this.prices = parseCostPriceTable(JSON.parse(fs.readFileSync(file, 'utf8')));
+        } catch {
+          console.warn('CADENCE_PRICES could not be loaded; unreported costs remain unknown.');
+        }
+      }
+    }
+    const row = { ...fromAgentRun(run), est_cost_usd: run.costUsd === undefined ? estimateRunCost(this.prices, run) ?? null : null };
+    const rows = must(await this.db.from('agent_runs').insert(row).select('*'), 'Record agent run');
     return rows[0] ? toAgentRun(rows[0]) : run;
   }
 
@@ -896,6 +913,10 @@ export class WorkspaceStore {
       query = query.is('bot_role', null);
     }
     return must(await query, 'List agent runs').map(toAgentRun);
+  }
+
+  public loadEpicReportData(projectId: string): Promise<EpicReportData> {
+    return createSupabaseEpicReportSource(this.db).loadEpicReportData(projectId);
   }
 
   // ---- Reviews ----

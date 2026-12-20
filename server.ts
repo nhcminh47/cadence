@@ -1,3 +1,4 @@
+import { loadEpicReports } from './server/epicReport.ts';
 import { createRoleBots, NUDGE_ROLES, type NudgeRole } from './server/roleBots.ts';
 import { LOCKER_KINDS, LOCKER_ROLES, LockerError, LockerStore, MAX_LOCKER_BODY, lockerFiles } from './server/lockers.ts';
 import crypto from 'node:crypto';
@@ -1760,6 +1761,22 @@ async function startServer() {
   // =========================================================================
   // 1. WORKSPACE UI ROUTES (/api/workspace/*)
   // =========================================================================
+  const listEpicReports = route(async (req, res) => {
+    const project = (await resolveProject(req))!;
+    res.json(await loadEpicReports(store, project.id));
+  });
+  const getEpicReport = route(async (req, res) => {
+    const project = (await resolveProject(req))!;
+    const epicId = sanitizeString(req.params.epicId, 64);
+    const report = (await loadEpicReports(store, project.id, { epicId, detail: true })).reports[0];
+    if (!report) throw new HttpError(404, 'Epic not found in this project.');
+    res.json(report);
+  });
+  app.get('/api/workspace/epic-reports', requireWorkspaceAccess, listEpicReports);
+  app.get('/api/workspace/epic-reports/:epicId', requireWorkspaceAccess, getEpicReport);
+  app.get('/api/v1/epic-reports', requireExternalAgentAuth, listEpicReports);
+  app.get('/api/v1/epic-reports/:epicId', requireExternalAgentAuth, getEpicReport);
+
   app.get('/api/workspace/state', requireWorkspaceAccess, route(async (_req, res) => {
     res.json(await store.getWorkspaceState());
   }));
