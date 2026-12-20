@@ -9,6 +9,7 @@
         "options": {}
       },
       "id": "trigger-dispatch-webhook",
+      "webhookId": "264ac81a-ca17-4bf6-a9ef-003676f950d2",
       "name": "Cadence Dispatch Webhook",
       "type": "n8n-nodes-base.webhook",
       "typeVersion": 2,
@@ -45,12 +46,25 @@
     {
       "parameters": {
         "conditions": {
-          "boolean": [
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 1
+          },
+          "conditions": [
             {
-              "value1": "={{ $json.claimed }}",
-              "value2": true
+              "id": "cadence-claim-confirmed",
+              "leftValue": "={{ $json.claimed === true }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
             }
-          ]
+          ],
+          "combinator": "and"
         }
       },
       "id": "if-claimed",
