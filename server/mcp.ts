@@ -5,6 +5,7 @@ import type { AgentCliKind } from '../src/shared/types.ts';
 import { AGENT_CLIS } from '../src/shared/usage.ts';
 import {
   BOT_ROLE_IDS,
+  RUN_PHASE_IDS,
   EPIC_STATES,
   EPIC_STATE_IDS,
   LABEL_GROUPS,
@@ -483,12 +484,14 @@ export function createCadenceMcpServer(ctx: CadenceMcpContext): McpServer {
     {
       title: 'List agent runs',
       description:
-        'Usage telemetry of Dev task runs and role bot runs, newest first, with totals: tokens, duration, outcome, and cost where the CLI reports it (Claude Code only).',
+        'Usage telemetry of Dev task runs and role bot runs, newest first, with totals and a byPhase breakdown: tokens, duration, outcome, and cost where the CLI reports it (Claude Code only). ' +
+        'Each run has a phase (spec, plan, implement, rework, review, merge) and Dev runs an attempt number.',
       inputSchema: {
         project: projectRef.optional(),
         task: z.string().max(64).optional().describe('Task key or id'),
         botRole: z.enum(BOT_ROLE_IDS).optional().describe('Filter to a specific role bot'),
         kind: z.enum(['task', 'bot']).optional().describe('Filter to Dev task runs or role bot runs'),
+        phase: z.enum(RUN_PHASE_IDS).optional().describe('Filter to one workflow phase, e.g. rework'),
         agentCli: agentCli.optional(),
         limit: z.number().int().min(1).max(2000).optional(),
       },

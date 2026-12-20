@@ -14,6 +14,9 @@ export type TaskType = 'story' | 'bug' | 'task' | 'chore' | 'epic';
 export type EpicState = 'idea' | 'proposed' | 'active' | 'done' | 'rejected';
 export type AgentCliKind = 'codex' | 'claude-code' | 'agy' | 'grok';
 export type BotRole = 'po' | 'ba' | 'sm' | 'bug-police' | 'qc' | 'tech-lead';
+
+/** The workflow phase an agent run served (RUN_PHASES in workflow.ts). */
+export type RunPhase = 'spec' | 'plan' | 'implement' | 'rework' | 'review' | 'merge';
 export type AssigneeKind = 'human' | 'agent';
 export type PipelineState = 'idle' | 'queued' | 'claimed' | 'running' | 'completed' | 'failed';
 export type SprintStatus = 'planned' | 'active' | 'completed';
@@ -72,6 +75,10 @@ export interface AgentRunMeta {
   exitCode?: number;
   workflowRunId?: string;
   usage?: AgentRunUsage;
+  /** Set when the run is claimed: a first implementation or rework after review / a merge conflict. */
+  phase?: RunPhase;
+  /** 1 for the task's first Dev run, then one more for each run after it. */
+  attempt?: number;
 }
 
 /**
@@ -113,6 +120,10 @@ export interface AgentRun extends AgentRunUsage {
   branch?: string;
   startedAt?: string;
   finishedAt: string;
+  /** Absent on Dev runs recorded before phases were tracked. */
+  phase?: RunPhase;
+  /** Dev runs only: which run of the task this was. */
+  attempt?: number;
 }
 
 export interface Task {
