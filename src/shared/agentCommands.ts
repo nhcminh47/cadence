@@ -137,6 +137,8 @@ export function buildN8nWorkflowJson(
     apiCredentialName?: string;
     sshCredentialName?: string;
     webhookPath?: string;
+    /** Enable only with the updated worker and a registered credential. */
+    experimentWorker?: boolean;
   } = {}
 ): Record<string, unknown> {
   const cleanBase = n8nReachableBase(baseUrl);
@@ -149,8 +151,9 @@ export function buildN8nWorkflowJson(
   const apiCredentials = { httpHeaderAuth: { name: options.apiCredentialName ?? DEFAULT_N8N_API_CREDENTIAL } };
   // The dashboard's dispatch webhook names the task, and the claim takes exactly that one (task keys
   // are unique across projects), so two dispatches run as two independent n8n executions.
+  const capability = options.experimentWorker ? ', workerCapability: "experiment-v1"' : '';
   const claimBody =
-    '{ workerName: "local-n8n-runner", costWorkerProtocol: "cadence-cost-v2", taskId: $json.body.taskKey, agentCli: $json.body.agentCli, workflowRunId: "n8n-" + $execution.id }';
+    `{ workerName: "local-n8n-runner", costWorkerProtocol: "cadence-cost-v2", taskId: $json.body.taskKey, agentCli: $json.body.agentCli, workflowRunId: "n8n-" + $execution.id${capability} }`;
 
   return {
     name: `Cadence — Local Agent CLI Dispatcher${options.projectKey ? ` (${options.projectKey})` : ''}`,
@@ -206,8 +209,7 @@ export function buildN8nWorkflowJson(
           // agentCli is one of three fixed values and task keys are [A-Z0-9-], both set by Cadence.
           // The task's branch is free text, so it is passed only when it is a plain branch name;
           // otherwise cadence-run picks agent/<TASK-KEY>.
-          command:
-            '={{ "printf %s \'" + $json.prompt.base64Encode() + "\' | cadence-run " + $json.agentCli + " " + $json.task.key + (/^[A-Za-z0-9][A-Za-z0-9._\\/-]{0,99}$/.test($json.task.repoBranch || "") ? " " + $json.task.repoBranch : "") }}',
+          command: "={{ \"printf %s '\" + $json.prompt.base64Encode() + \"' | cadence-run \" + ($json.experimentWorker ? \"--experiment '\" + JSON.stringify($json.experimentWorker).base64Encode() + \"' \" : \"\") + $json.agentCli + \" \" + $json.task.key + (/^[A-Za-z0-9][A-Za-z0-9._\\/-]{0,99}$/.test($json.task.repoBranch || \"\") ? \" \" + $json.task.repoBranch : ($json.experimentWorker ? \" ''\" : \"\")) }}",
           cwd: '/workspace',
         },
         id: 'ssh-agent-worker',
@@ -230,10 +232,7 @@ export function buildN8nWorkflowJson(
 
           sendBody: true,
           specifyBody: 'json',
-          jsonBody:
-            // cadence-run ends stdout with CADENCE_USAGE=<json> (telemetry, sent as `usage`) and, in
-            // clone mode, CADENCE_BRANCH=<branch>; the summary is the agent's answer without them.
-            '={{ JSON.stringify({ event: $json.code === 0 ? "complete" : "failed", taskKey: $("Claim Dispatched Task").item.json.task.key, agentCli: $("Claim Dispatched Task").item.json.agentCli, workflowRunId: $("Claim Dispatched Task").item.json.task.lastAgentRun?.workflowRunId, costWorkerProtocol: "cadence-cost-v2", costClaimId: $("Claim Dispatched Task").item.json.task.lastAgentRun?.costClaimId, status: "in_review", repoBranch: (String($json.stdout || "").match(/^CADENCE_BRANCH=(\\S+)$/m) || [])[1], usage: (String($json.stdout || "").match(/^CADENCE_USAGE=(\\{.*\\})$/m) || [])[1], summary: String(String($json.stdout || "").replace(/^CADENCE_[A-Z]+=.*$/gm, "").trim() || $json.stderr || ($json.error && ($json.error.message || $json.error)) || $json.message || ($json.code === undefined ? "The SSH step returned no result: check the SSH credential (host cadence-agent-worker, port 2222, user agent)" : "Agent execution finished")).slice(-600), exitCode: $json.code ?? 1 }) }}',
+          jsonBody: "={{ JSON.stringify({ event: $json.code === 0 ? \"complete\" : \"failed\", taskKey: $(\"Claim Dispatched Task\").item.json.task.key, agentCli: $(\"Claim Dispatched Task\").item.json.agentCli, workflowRunId: $(\"Claim Dispatched Task\").item.json.task.lastAgentRun?.workflowRunId, costWorkerProtocol: \"cadence-cost-v2\", costClaimId: $(\"Claim Dispatched Task\").item.json.task.lastAgentRun?.costClaimId, status: \"in_review\", experimentClaim: !!$(\"Claim Dispatched Task\").item.json.experimentWorker, experimentResult: $(\"Claim Dispatched Task\").item.json.experimentWorker ? (JSON.parse((String($json.stdout || \"\").match(/^CADENCE_EXPERIMENT=(\\{\"workflowRunId\":\"[a-zA-Z0-9][a-zA-Z0-9._:-]{0,59}\",\"mode\":\"(?:applied|fallback)\"\\})\\r?$/m) || [])[1] || \"null\") || undefined) : undefined, repoBranch: (String($json.stdout || \"\").match(/^CADENCE_BRANCH=(\\S+)$/m) || [])[1], usage: (String($json.stdout || \"\").match(/^CADENCE_USAGE=(\\{.*\\})$/m) || [])[1], summary: String(String($json.stdout || \"\").replace(/^CADENCE_[A-Z]+=.*$/gm, \"\").trim() || $json.stderr || ($json.error && ($json.error.message || $json.error)) || $json.message || ($json.code === undefined ? \"The SSH step returned no result: check the SSH credential (host cadence-agent-worker, port 2222, user agent)\" : \"Agent execution finished\")).slice(-600), exitCode: $json.code ?? 1 }) }}",
           options: {},
         },
         id: 'http-report',

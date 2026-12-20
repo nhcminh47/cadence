@@ -1,3 +1,9 @@
+import {
+  claimExperimentTask, EXPERIMENT_WORKER_PROTOCOL, EXPERIMENT_WORKFLOW_ID,
+  experimentWorkerEnabled, readExperimentMode, type ExperimentWorkerEnvelope,
+} from './server/n8nExperiments.ts';
+import { experimentResults } from './server/experimentReport.ts';
+import { experimentDraftSchema } from './server/supabaseExperiments.ts';
 import { FINDING_REASON_IDS, isFindingReason } from './src/shared/failureReasons.ts';
 import { loadEpicReports } from './server/epicReport.ts';
 import { createRoleBots, NUDGE_ROLES, type NudgeRole } from './server/roleBots.ts';
@@ -1710,6 +1716,64 @@ async function startServer() {
     void resumeAfterQuota();
   }
 
+  async function handleExperimentWorkerCompletion(
+    req: Request, res: Response, existing: Task, event: string, usage: AgentRunUsage | undefined,
+    agentCli: AgentCliKind, summary: string, repoBranch: string, prUrl: string
+  ) {
+    // Same verifier and HMAC route as legacy/cost n8n callbacks; no user-supplied token ID or arm.
+    const workerTokenId = res.locals.costWorkerTokenId as string | undefined;
+    if (!workerTokenId) throw new HttpError(403, 'Experiment completion requires the verified n8n worker credential.');
+    const workflowRunId = req.body?.workflowRunId;
+    if (typeof workflowRunId !== 'string' || !EXPERIMENT_WORKFLOW_ID.test(workflowRunId)) {
+      throw new HttpError(400, 'Experiment completion requires the original workflow run ID.');
+    }
+    if (event !== 'complete' && event !== 'failed') throw new HttpError(400, 'Experimental callbacks only finish claims.');
+    const exitCode = req.body?.exitCode;
+    if (!Number.isInteger(exitCode) || exitCode < -2147483648 || exitCode > 2147483647 ||
+        (event === 'complete' && exitCode !== 0) || (event === 'failed' && exitCode === 0)) {
+      throw new HttpError(400, 'The experiment completion event and exit code must agree.');
+    }
+    const reportedMode = readExperimentMode(req.body?.experimentResult, workflowRunId);
+    if (reportedMode === null) throw new HttpError(409, 'The experiment worker result does not match this workflow ID.');
+    const mode = usage?.agentCli ? reportedMode : 'unknown';
+    const skipped = event === 'failed' && exitCode === 75 && !usage && mode === 'unknown' &&
+      /No agent quota available/.test(summary);
+    let result;
+    try {
+      result = await store.finishExperimentTask({
+        taskId: existing.id, workflowRunId, workerTokenId,
+        outcome: event === 'complete' ? 'succeeded' : skipped ? 'skipped' : 'failed',
+        exitCode, mode, metrics: usage, repoBranch, prUrl, summary, actualCli: usage?.agentCli,
+      });
+    } catch (error) {
+      if (error instanceof Error && /does not match|not the active claim|Unknown experiment task/.test(error.message)) {
+        throw new HttpError(409, 'The receipt does not match this task, worker credential or active run.');
+      }
+      throw error;
+    }
+    const updated = await store.findTask(result.task_id);
+    if (result.duplicate) {
+      res.json({ ok: true, duplicate: true, task: updated });
+      return;
+    }
+    if (!updated) throw new HttpError(404, 'Experiment task no longer exists.');
+    const velocity = await broadcastTask('task:updated', updated);
+    roleBots.changed(existing, updated);
+    if (skipped) quotaHeld.set(updated.id, Math.max(Date.now() + 10 * 60_000, quotaPause()));
+    if (result.run_id) {
+      const run = await store.findAgentRun(result.run_id);
+      if (run) broadcast({ type: 'run:recorded', payload: run });
+    }
+    const activity = await recordActivity({
+      projectId: updated.projectId, actorName: 'n8n Local Runner', actorKind: 'n8n',
+      agentCli: updated.lastAgentRun?.agentCli ?? agentCli, taskKey: updated.key, taskId: updated.id,
+      action: skipped ? `No agent quota for ${updated.key}: re-queued until quota returns`
+        : `${updated.key} ${event === 'complete' ? 'finished -> In Review' : 'run failed'}`,
+      details: summary || `Workflow run ${workflowRunId}`,
+    });
+    res.json({ ok: true, task: updated, velocity, activity });
+  }
+
   async function handleN8nWebhookEvent(req: Request, res: Response) {
     const event = sanitizeString(req.body?.event, 40);
     const finished = event === 'complete' || event === 'failed';
@@ -1735,9 +1799,19 @@ async function startServer() {
     const prUrl = sanitizeSafeUrl(req.body?.prUrl);
     const repoBranch = sanitizeString(req.body?.repoBranch, 100);
     const protectedProject = (await store.findProject(existing.projectId))?.costLimitsActive === true;
-    // A receipt can be safely replayed after the project owner disables future protection.
-    // Protected tasks must never silently fall back to the legacy two-write completion.
-    if (protectedProject || req.body?.costClaimId !== undefined) {
+    // Match a receipt before consulting current project settings. A prior result remains
+    // idempotent after the project changes mode; only the exact ledger owner can finish it.
+    if (req.body?.costClaimId !== undefined) {
+      await handleCostWorkerCompletion(req, res, existing, event, usage, agentCli, summary, repoBranch);
+      return;
+    }
+    if (existing.lastAgentRun?.experimentClaim === true || req.body?.experimentClaim === true ||
+        req.body?.experimentResult !== undefined) {
+      await handleExperimentWorkerCompletion(req, res, existing, event, usage, agentCli, summary, repoBranch, prUrl);
+      return;
+    }
+    // Protected tasks must never silently fall back to legacy completion.
+    if (protectedProject) {
       await handleCostWorkerCompletion(req, res, existing, event, usage, agentCli, summary, repoBranch);
       return;
     }
@@ -1863,6 +1937,54 @@ async function startServer() {
   // =========================================================================
   // 1. WORKSPACE UI ROUTES (/api/workspace/*)
   // =========================================================================
+  const experiments = store.experimentStore();
+  const findExperimentProject = async (req: Request) => {
+    const project = await store.findProject(sanitizeString(req.params.projectId, 64));
+    if (!project) throw new HttpError(404, 'Project not found.');
+    return project;
+  };
+  const experimentPath = '/api/workspace/projects/:projectId/experiments';
+  app.get(experimentPath, requireWorkspaceAccess, route(async (req, res) => {
+    const project = await findExperimentProject(req);
+    res.json({ experiments: await experiments.list(project.id) });
+  }));
+  app.get(experimentPath + '/:experimentId/results', requireWorkspaceAccess, route(async (req, res) => {
+    const project = await findExperimentProject(req);
+    const id = sanitizeString(req.params.experimentId, 64);
+    if (!await experiments.get(project.id, id)) throw new HttpError(404, 'Experiment not found.');
+    res.json(await experimentResults(experiments, project.id, id));
+  }));
+  app.post(experimentPath, requireWorkspaceAccess, route(async (req, res) => {
+    const project = await findExperimentProject(req);
+    if (project.archivedAt) throw new HttpError(409, 'Archived projects cannot run experiments.');
+    const result = experimentDraftSchema.safeParse(req.body);
+    if (!result.success) throw new HttpError(400, result.error.issues[0]?.message ?? 'Invalid experiment.');
+    res.status(201).json({ experiment: await experiments.create(project.id, result.data) });
+  }));
+  app.post(experimentPath + '/:experimentId/:action(start|stop)', requireWorkspaceAccess, route(async (req, res) => {
+    const project = await findExperimentProject(req);
+    const id = sanitizeString(req.params.experimentId, 64);
+    const action = req.params.action === 'start' ? 'start' : 'stop';
+    if (action === 'start' && (project.archivedAt || project.costLimitsActive || !experimentWorkerEnabled() || !await experiments.canStart(project.id))) {
+      throw new HttpError(409, 'Enable a compatible n8n worker and leave cost limits off for this project before starting an experiment.');
+    }
+    const result = await experiments.change(project.id, id, action);
+    if (!result) throw new HttpError(409, 'Experiment cannot transition, or a phase already has an active experiment.');
+    res.json({ experiment: result });
+  }));
+
+  app.get('/api/v1/experiments', requireExternalAgentAuth, route(async (req, res) => {
+    const project = (await resolveProject(req))!;
+    const summaries = (await experiments.list(project.id)).map(({ arms: _configuration, ...experiment }) => experiment);
+    res.json({ experiments: summaries });
+  }));
+  app.get('/api/v1/experiments/:experimentId/results', requireExternalAgentAuth, route(async (req, res) => {
+    const project = (await resolveProject(req))!;
+    const id = sanitizeString(req.params.experimentId, 64);
+    if (!await experiments.get(project.id, id)) throw new HttpError(404, 'Experiment not found.');
+    res.json(await experimentResults(experiments, project.id, id));
+  }));
+
   const listEpicReports = route(async (req, res) => {
     const project = (await resolveProject(req))!;
     res.json(await loadEpicReports(store, project.id));
@@ -1917,6 +2039,9 @@ async function startServer() {
     const project = await store.findProject(req.params.id);
     if (!project) throw new HttpError(404, 'Project not found.');
     if (project.archivedAt) throw new HttpError(409, 'Archived projects cannot change cost limits.');
+    if (req.body.active && (await store.experimentStore().list(project.id)).some(e => e.status === 'active')) {
+      throw new HttpError(409, 'Stop the project’s experiments before enabling cost protection.');
+    }
     const limits = parseCostLimits(req.body?.limits);
     try {
       await store.configureCostLimits(project.id, limits, req.body.active);
@@ -2013,7 +2138,10 @@ async function startServer() {
 
   app.get('/api/workspace/n8n-workflow', requireWorkspaceAccess, route(async (req, res) => {
     const project = await resolveProject(req, { required: false, fallbackToOnly: false });
-    res.json(buildN8nWorkflowJson(getBaseUrl(req), { projectKey: project?.key }));
+    res.json(buildN8nWorkflowJson(getBaseUrl(req), {
+      projectKey: project?.key,
+      experimentWorker: experimentWorkerEnabled(),
+    }));
   }));
 
   // Live pipeline webhook tester invoked from UI -> executes real server pipeline handler & WebSocket broadcast
@@ -2246,6 +2374,7 @@ async function startServer() {
     }
     const targetProject = target ? project ?? await store.findProject(target.projectId) : project;
     let claimed: Awaited<ReturnType<typeof store.claimNextQueuedTask>>;
+    let experimentWorker: ExperimentWorkerEnvelope | null = null;
     if (targetProject?.costLimitsActive) {
       const workerTokenId = res.locals.costWorkerTokenId as string | undefined;
       if (!costWorkerEnabled() || req.body?.costWorkerProtocol !== COST_WORKER_PROTOCOL || !workerTokenId) {
@@ -2269,6 +2398,19 @@ async function startServer() {
       }
       const task = await store.findTask(result.task_id);
       claimed = task ? { task, agentCli: result.agent_cli } : null;
+    } else if (experimentWorkerEnabled() && req.body?.workerCapability === EXPERIMENT_WORKER_PROTOCOL &&
+               res.locals.costWorkerTokenId && target) {
+      const originalRunId = req.body?.workflowRunId;
+      if (typeof originalRunId !== 'string' || !EXPERIMENT_WORKFLOW_ID.test(originalRunId)) {
+        throw new HttpError(400, 'Experiment n8n claims need a valid workflow run ID.');
+      }
+      const result = await claimExperimentTask(store.client, {
+        projectId: target.projectId, taskId: target.id, workflowRunId: originalRunId,
+        workerTokenId: res.locals.costWorkerTokenId as string, agentCli,
+      });
+      const task = result ? await store.findTask(result.task_id) : null;
+      claimed = result && task ? { task, agentCli: result.agent_cli } : null;
+      experimentWorker = result?.experiment_worker ?? null;
     } else {
       claimed = await store.claimNextQueuedTask({ projectId: project?.id, agentCli, taskRef, workflowRunId });
     }
@@ -2302,6 +2444,7 @@ async function startServer() {
       task: claimed.task,
       prompt: buildAgentPrompt(claimed.task, openFindings, epic),
       cliCommand: buildCliCommand(claimed.agentCli, claimed.task, baseUrl),
+      ...(experimentWorker ? { experimentWorker } : {}),
       openFindings,
     });
   }));

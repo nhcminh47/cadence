@@ -89,6 +89,8 @@ export interface AgentRunMeta {
   workflowRunId?: string;
   /** Server-generated receipt, owned by the authenticated n8n v2 credential. */
   costClaimId?: string;
+  /** This n8n run requires the matching experiment receipt on completion. */
+  experimentClaim?: boolean;
   usage?: AgentRunUsage;
   /** Set when the run is claimed: a first implementation or rework after review / a merge conflict. */
   phase?: RunPhase;

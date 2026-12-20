@@ -484,6 +484,17 @@ export function createCadenceMcpServer(ctx: CadenceMcpContext): McpServer {
   );
 
   server.registerTool(
+    'cadence_list_experiments',
+    {
+      title: 'List workflow experiments',
+      description: 'Read experiment status and phase for a project. Changes are made in the workspace by a human.',
+      inputSchema: { project: projectRef.optional() },
+      annotations: readOnly,
+    },
+    ({ project }) => run(() => api('GET', '/experiments', { query: { project } }))
+  );
+
+  server.registerTool(
     'cadence_list_agent_runs',
     {
       title: 'List agent runs',

@@ -1,3 +1,4 @@
+import type { ExperimentDashboardApi } from '../components/Experiments.tsx';
 import type { EpicReport, ProjectOverhead } from '../shared/epic-report.ts';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type {
@@ -53,6 +54,14 @@ export const epicReportApi = {
     `/api/workspace/epic-reports?project=${encodeURIComponent(projectId)}`),
   detail: (projectId: string, epicId: string) => apiFetch<EpicReport>(
     `/api/workspace/epic-reports/${encodeURIComponent(epicId)}?project=${encodeURIComponent(projectId)}`),
+};
+
+const experimentsUrl = (id: string) => `/api/workspace/projects/${encodeURIComponent(id)}/experiments`;
+export const experimentDashboardApi: ExperimentDashboardApi = {
+  listExperiments: id => apiFetch(experimentsUrl(id)),
+  experimentResults: (id, experimentId) => apiFetch(`${experimentsUrl(id)}/${encodeURIComponent(experimentId)}/results`),
+  createExperiment: (id, draft) => apiFetch(experimentsUrl(id), { method: 'POST', body: JSON.stringify(draft) }),
+  changeExperiment: (id, experimentId, action) => apiFetch(`${experimentsUrl(id)}/${encodeURIComponent(experimentId)}/${action}`, { method: 'POST' }),
 };
 
 export const workspaceApi = {

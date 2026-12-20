@@ -1,3 +1,5 @@
+import { finishExperimentTask } from './n8nExperiments.ts';
+import { createSupabaseExperimentStore } from './supabaseExperiments.ts';
 import { isFindingReason, type FindingReason } from '../src/shared/failureReasons.ts';
 import fs from 'node:fs';
 import { estimateRunCost, parseCostPriceTable, type PriceEntry } from './costPricing.ts';
@@ -924,6 +926,11 @@ export class WorkspaceStore {
     return finishCostedTask(this.db, { ...input, estimatedCostUsd });
   }
 
+  public finishExperimentTask(input: Omit<Parameters<typeof finishExperimentTask>[1], 'estimatedCostUsd'>) {
+    const estimatedCostUsd = input.outcome !== 'skipped' && input.metrics ? this.estimateUsageCost(input.metrics) : undefined;
+    return finishExperimentTask(this.db, { ...input, estimatedCostUsd });
+  }
+
   public configureCostLimits(projectId: string, limits: CostLimits | null, active: boolean) {
     return setWorkspaceCostLimits(this.db, projectId, limits, active);
   }
@@ -952,6 +959,10 @@ export class WorkspaceStore {
       query = query.is('bot_role', null);
     }
     return must(await query, 'List agent runs').map(toAgentRun);
+  }
+
+  public experimentStore() {
+    return createSupabaseExperimentStore(this.db);
   }
 
   public loadEpicReportData(projectId: string): Promise<EpicReportData> {

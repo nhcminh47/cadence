@@ -23,7 +23,43 @@ set -euo pipefail
 
 if [ -r /etc/cadence-agent.env ]; then . /etc/cadence-agent.env; fi
 
+# A versioned invocation is intentionally not a valid legacy CLI name. Configuration is
+# a bounded base64 JSON argument, never shell syntax. No mode is emitted until a CLI ran.
+experiment_json=""
+experiment_mode=""
+experiment_fallback=false
+experiment_on=false
+experiment_run_id=""
+experiment_cli=""
+experiment_model=""
+experiment_prompt=""
+if [[ "${1:-}" == --experiment ]]; then
+  if [[ $# -ne 5 || ${#2} -gt 32768 || ! "$2" =~ ^[A-Za-z0-9+/]+={0,2}$ ]]; then
+    echo "cadence-run: invalid experiment envelope" >&2; exit 64
+  fi
+  experiment_json="$(printf '%s' "$2" | base64 -d)" || exit 64
+  if ! jq -e '
+    type == "object" and (keys == ["armConfig","workflowRunId"])
+    and (.workflowRunId | type == "string" and test("^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,59}$"))
+    and (.armConfig | type == "object" and
+      ((keys - ["agentCli","model","promptAddendum"]) | length == 0) and
+      (if has("agentCli") then (.agentCli | type == "string" and test("^(codex|claude-code|agy|grok)$")) else true end) and
+      (if has("model") then (.model | type == "string" and test("^[a-zA-Z0-9][a-zA-Z0-9._:/@+-]{0,159}$")) else true end) and
+      (if has("promptAddendum") then (.promptAddendum | type == "string" and utf8bytelength <= 4096 and index("\u0000") == null) else true end)
+    )' <<< "$experiment_json" > /dev/null 2>&1; then
+    echo "cadence-run: invalid experiment configuration" >&2; exit 64
+  fi
+  experiment_run_id="$(jq -r '.workflowRunId' <<< "$experiment_json")"
+  experiment_cli="$(jq -r '.armConfig.agentCli // ""' <<< "$experiment_json")"
+  experiment_model="$(jq -r '.armConfig.model // ""' <<< "$experiment_json")"
+  # Command substitution otherwise strips intentional trailing newlines in the addendum.
+  experiment_prompt="$(jq -jr '(.armConfig.promptAddendum // ""), "\u0001"' <<< "$experiment_json")"
+  experiment_prompt="${experiment_prompt%$'\001'}"
+  experiment_on=true
+  shift 2
+fi
 agent="${1:-}"
+original_agent="$agent"
 task_key="${2:-}"
 branch="${3:-}"
 project_key="${CADENCE_PROJECT:-}"
@@ -43,6 +79,10 @@ fi
 if [[ -n "$project_key" && ! "$project_key" =~ ^[A-Za-z0-9_-]{1,40}$ ]]; then
   echo "cadence-run: invalid CADENCE_PROJECT" >&2
   exit 64
+fi
+
+if $experiment_on && { [ -z "$task_key" ] || [ -z "${CADENCE_TOKEN:-}" ]; }; then
+  echo "cadence-run: experiment requires an authenticated Dev claim" >&2; exit 64
 fi
 
 prompt="$(base64 -d)" || { echo "cadence-run: stdin is not valid base64" >&2; exit 64; }
@@ -80,6 +120,11 @@ if [ -n "$task_key" ] && [ -n "${CADENCE_TOKEN:-}" ]; then
         "$cadence_url/api/v1/tasks/$task_key")"; then
     log "could not look up $task_key in Cadence at $cadence_url"
     exit 69
+  fi
+  if $experiment_on && ! jq -e --arg id "$experiment_run_id" --arg key "$task_key" '
+    .task.key == $key and .task.pipelineState == "running" and .task.lastAgentRun.workflowRunId == $id and .task.lastAgentRun.experimentClaim == true
+  ' <<< "$task_json" > /dev/null 2>&1; then
+    log "experiment envelope does not match the active Dev claim"; exit 69
   fi
   use_repo_folder "$(jq -r '.project.repoPath // ""' <<< "$task_json")" "$task_key"
 elif [ -n "$task_key" ]; then
@@ -164,7 +209,7 @@ strip_model_args() {
     if $skip; then skip=false; continue; fi
     case "$arg" in
       --model | -m) skip=true; continue ;;
-      --model=*) continue ;;
+      --model=* | -m?*) continue ;;
     esac
     stripped+=("$arg")
   done
@@ -196,27 +241,54 @@ last_file="$(mktemp)"
 err_file="$(mktemp)"
 trap 'rm -f "$out_file" "$last_file" "$err_file"' EXIT
 
-build_command() {
-local run_prompt="$prompt"
-if $orchestrate; then run_prompt+=$'\n\n'"$(delegation_note)"; fi
-
-case "$agent" in
-  codex)       cmd=(codex "${codex_global[@]}" exec --json -o "$last_file" "${codex_args[@]}" "$run_prompt") ;;
-  claude-code) cmd=(claude -p "$prompt" --output-format json "${claude_args[@]}") ;;
-  agy)         cmd=(agy -p "$run_prompt" --output-format json "${agy_args[@]}") ;;
-  grok)        cmd=(grok -p "$run_prompt" --output-format json "${grok_args[@]}") ;;
-  *)
-    echo "cadence-run: unknown agent CLI '$agent' (use codex, claude-code, agy or grok)" >&2
-    exit 64
-    ;;
-esac
-
-if ! command -v "${cmd[0]}" > /dev/null; then
-  echo "cadence-run: '${cmd[0]}' is not installed in the agent worker" >&2
-  exit 127
-fi
+cli_executable() {
+  case "$1" in
+    codex|agy|grok) printf '%s' "$1" ;;
+    claude-code) printf '%s' claude ;;
+    *) return 1 ;;
+  esac
 }
-build_command
+
+# Fallback is entered only before executing any CLI. Reset every experimental override.
+use_experiment_baseline() {
+  experiment_fallback=true
+  experiment_on=false
+  agent="$original_agent"
+}
+
+build_command() {
+  local run_prompt="$prompt" claude_prompt="$prompt"
+  local -a cli_args
+  if $orchestrate; then run_prompt+=$'\n\n'"$(delegation_note)"; fi
+  case "$agent" in
+    codex) cli_args=("${codex_args[@]}") ;;
+    claude-code) cli_args=("${claude_args[@]}") ;;
+    agy) cli_args=("${agy_args[@]}") ;;
+    grok) cli_args=("${grok_args[@]}") ;;
+    *) log "invalid agent CLI '$agent'"; exit 64 ;;
+  esac
+  if $experiment_on; then
+    if [ -n "$experiment_model" ]; then
+      strip_model_args "${cli_args[@]}"
+      cli_args=("${stripped[@]}" --model "$experiment_model")
+    fi
+    if [ -n "$experiment_prompt" ]; then
+      run_prompt+=$'\n\n'"$experiment_prompt"
+      claude_prompt+=$'\n\n'"$experiment_prompt"
+    fi
+  fi
+  ran_cli_args=("${cli_args[@]}")
+  case "$agent" in
+    codex)       cmd=(codex "${codex_global[@]}" exec --json -o "$last_file" "${cli_args[@]}" "$run_prompt") ;;
+    claude-code) cmd=(claude -p "$claude_prompt" --output-format json "${cli_args[@]}") ;;
+    agy)         cmd=(agy -p "$run_prompt" --output-format json "${cli_args[@]}") ;;
+    grok)        cmd=(grok -p "$run_prompt" --output-format json "${cli_args[@]}") ;;
+  esac
+  if ! command -v "${cmd[0]}" > /dev/null; then
+    log "'${cmd[0]}' is not installed in the agent worker"; exit 127
+  fi
+}
+if ! $experiment_on; then build_command; fi
 
 # The value of -m/--model in a CLI's argument list, if any.
 arg_model() {
@@ -322,7 +394,7 @@ report_run() {
           } | .totalTokens = .inputTokens + .outputTokens end' "$out_file" 2> /dev/null)" || usage=""
       # Model: an explicit -m/--model, else what the session actually used (its rollout log
       # records it per turn), else the default in config.toml.
-      model="$(arg_model "${codex_args[@]}")"
+      model="$(arg_model "${ran_cli_args[@]}")"
       root_id="$(jq -Rrn '[inputs | fromjson? | select(.type == "thread.started") | .thread_id] | first // empty' "$out_file" 2> /dev/null)" || root_id=""
       if [ -z "$model" ]; then
         local thread_id="$root_id" session_file
@@ -352,7 +424,7 @@ report_run() {
         "$out_file" 2> /dev/null)" || usage=""
       # agy's JSON has no model; its conversation transcript names the model of every step.
       # Take an explicit --model, else the model most steps used.
-      model="$(arg_model "${agy_args[@]}")"
+      model="$(arg_model "${ran_cli_args[@]}")"
       root_id="$(jq -r '.conversation_id // empty' "$out_file" 2> /dev/null)" || root_id=""
       if [ -z "$model" ]; then
         local conversation_id="$root_id" transcript
@@ -379,7 +451,7 @@ report_run() {
           }
         | .totalTokens = (if .inputTokens != null and .outputTokens != null then .inputTokens + .outputTokens else null end)' \
         "$out_file" 2> /dev/null)" || usage=""
-      model="$(arg_model "${grok_args[@]}")"
+      model="$(arg_model "${ran_cli_args[@]}")"
       [ -n "$model" ] || model="$(jq -r '.model // empty' "$out_file" 2> /dev/null)" || model=""
       ;;
   esac
@@ -397,13 +469,21 @@ report_run() {
         | .totalTokens = .inputTokens + .outputTokens' <<< "$usage")" || true
     fi
   fi
-  printf '%s\n' "$text"
+  # The model's text is not worker telemetry and cannot forge the reserved envelope.
+  if [ -n "$experiment_run_id" ]; then
+    printf '%s\n' "$text" | sed '/^CADENCE_[A-Z_]*=/d'
+  else
+    printf '%s\n' "$text"
+  fi
   echo
   last_usage_json="$(jq -c --argjson d "$duration_ms" --arg a "$agent" --arg m "$model" --argjson o "$orchestrate" \
     --arg acc "$account" \
     '. + {agentCli: $a, durationMs: $d} + (if $m != "" then {model: $m} else {} end) + (if $acc != "" then {agentAccount: $acc} else {} end) + (if $o then {orchestrated: true} else {} end) | with_entries(select(.value != null))' \
     <<< "$usage" 2> /dev/null || printf '{"agentCli":"%s","durationMs":%s}' "$agent" "$duration_ms")"
   printf 'CADENCE_USAGE=%s\n' "$last_usage_json"
+  if [ -n "$experiment_mode" ]; then
+    printf 'CADENCE_EXPERIMENT=%s\n' "$(jq -nc --arg id "$experiment_run_id" --arg mode "$experiment_mode" '{workflowRunId:$id,mode:$mode}')"
+  fi
 }
 
 detect_bot_role() {
@@ -487,19 +567,37 @@ started_iso=""
 quota_skipped=false
 run_agent() {
   local started ended selected excluded="" limited auth_failed deadline=$((SECONDS + quota_wait)) free_at
-  local assigned="$agent" balance=false retries=0 query auth_retry=false
+  local assigned="$agent" balance=false retries=0 query auth_retry=false pin=false picked_cli picked_account
+  if $experiment_on && [[ -n "$experiment_cli" || -n "$experiment_model" ]]; then
+    agent="${experiment_cli:-$original_agent}"
+    if ! command -v "$(cli_executable "$agent")" > /dev/null; then
+      log "experiment CLI unavailable before launch; using the original configuration"
+      use_experiment_baseline
+    else pin=true
+    fi
+  fi
   if [[ "$agent" =~ ^(codex|agy|claude-code|grok)$ && "${CADENCE_BALANCE:-true}" == true ]]; then balance=true; fi
   started_iso="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   started="$(date +%s%3N)"
   while true; do
     if $balance; then
       query="pid=$$&cli=$agent&exclude=$excluded&project=$(jq -rn --arg v "$run_project" '$v|@uri')&role=$(jq -rn --arg v "$run_role" '$v|@uri')"
+      if $pin; then query+="&pinCli=1"; fi
       if ! selected="$(curl -fsS --max-time 20 -X POST "$pool/reserve?$query")"; then
+        # A reservation might exist despite a lost response. Do not guess or run it twice.
+        if $pin; then log "experiment reservation outcome unknown; no CLI ran"; exit 69; fi
         log "capacity monitor unavailable, using assigned CLI"
         selected="$agent"
         balance=false
       fi
       if [ "${selected%% *}" = wait ]; then
+        if $pin; then
+          log "experiment CLI has no eligible capacity before launch; trying the original configuration"
+          use_experiment_baseline
+          pin=false
+          excluded=""
+          continue
+        fi
         # A refused login with no other account left is that run's failure, not a lack of quota.
         if $auth_retry; then break; fi
         if (( SECONDS >= deadline )); then
@@ -521,10 +619,24 @@ run_agent() {
       fi
       # "codex work": the CLI and the account; an older monitor answers the CLI alone.
       [[ "$selected" =~ ^(codex|agy|claude-code|grok)(\ [a-z0-9][a-z0-9_-]{0,31})?$ ]] || exit 69
-      agent="${selected%% *}"
-      if [[ "$selected" == *" "* ]]; then use_account "${selected#* }"; else use_account default; fi
+      picked_cli="${selected%% *}"
+      picked_account=default
+      if [[ "$selected" == *" "* ]]; then picked_account="${selected#* }"; fi
+      if $pin && [[ "$picked_cli" != "$agent" ]]; then
+        # Older monitors ignore pinCli. Undo their known reservation before trying ordinary routing.
+        if ! curl -fsS --max-time 5 -X POST "$pool/release?pid=$$&cli=$picked_cli&account=$picked_account&limited=0&auth=0" >/dev/null; then
+          log "could not release mismatched experiment reservation; no CLI ran"; exit 69
+        fi
+        log "capacity monitor selected an incompatible CLI before launch; using the original configuration"
+        use_experiment_baseline
+        pin=false
+        excluded=""
+        continue
+      fi
+      agent="$picked_cli"
+      use_account "$picked_account"
       log "selected $agent/$account for ${task_key:-${project_key:-shared} bot}"
-      if [[ "$assigned" != "$agent" && -n "${task_json:-}" ]] && jq -e '.task.pipelineState == "running" or .task.pipelineState == "claimed"' <<< "$task_json" >/dev/null; then
+      if [[ -z "$experiment_run_id" && "$assigned" != "$agent" && -n "${task_json:-}" ]] && jq -e '.task.pipelineState == "running" or .task.pipelineState == "claimed"' <<< "$task_json" >/dev/null; then
         curl -fsS --max-time 10 -X PATCH -H "Authorization: Bearer $CADENCE_TOKEN" -H 'Content-Type: application/json' \
           -d "$(jq -nc --arg cli "$agent" '{agentCli:$cli}')" "$cadence_url/api/v1/tasks/$task_key" >/dev/null || log "Could not update assignee"
         assigned="$agent"
@@ -534,6 +646,10 @@ run_agent() {
     : > "$last_file"
     run_code=0
     env "${run_env[@]}" "${cmd[@]}" < /dev/null > "$out_file" 2> "$err_file" || run_code=$?
+    # Exit 126/127 is not sufficient evidence a CLI was actually invoked.
+    if [ -n "$experiment_run_id" ] && [[ "$run_code" != 126 && "$run_code" != 127 ]]; then
+      if $experiment_fallback; then experiment_mode=fallback; else experiment_mode=applied; fi
+    fi
     cat "$err_file" >&2
     limited=0 auth_failed=0
     if $balance; then
@@ -556,7 +672,8 @@ run_agent() {
       # Replay only a rejected start, never a turn with possible side effects (Claude Code counts
       # a refused start as one turn, but one with no output tokens). Another account
       # of the same CLI is tried first; the monitor answers "wait" once none is left.
-      if [[ "$limited" == 1 || "$auth_failed" == 1 ]] && (( retries < 6 )) &&
+      # All experimental claims are single-launch, regardless of ambiguous provider output.
+      if [[ -z "$experiment_run_id" && ( "$limited" == 1 || "$auth_failed" == 1 ) ]] && (( retries < 6 )) &&
          jq -Rse 'split("\n") | map(fromjson? | objects | select(.item != null or .type=="turn.completed" or ((.num_turns // 0)>0 and (.usage.output_tokens // 1)>0))) | length==0' "$out_file" >/dev/null; then
         excluded+="${excluded:+,}$agent/${account:-default}"
         retries=$((retries + 1))
