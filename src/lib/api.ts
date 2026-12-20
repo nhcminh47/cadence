@@ -8,6 +8,7 @@ import type {
   AgentCapacity,
   AgentCliKind,
   ApiTokenPublic,
+  CostLimits,
   EpicState,
   PipelineState,
   Project,
@@ -83,6 +84,15 @@ export const workspaceApi = {
       method: 'PATCH',
       body: JSON.stringify(patch),
     }),
+  getProjectCostLimits: (projectId: string) =>
+    apiFetch<{ active: boolean; limits: CostLimits | null; workerEnabled: boolean }>(
+      `/api/workspace/projects/${encodeURIComponent(projectId)}/cost-limits`),
+  setProjectCostLimits: (projectId: string, limits: CostLimits | null, active: boolean) =>
+    apiFetch<{ project: Project }>(`/api/workspace/projects/${encodeURIComponent(projectId)}/cost-limits`, {
+      method: 'PUT', body: JSON.stringify({ limits, active }),
+    }),
+  resetTaskAllowance: (taskId: string) =>
+    apiFetch<{ task: Task }>(`/api/workspace/tasks/${encodeURIComponent(taskId)}/cost-allowance/reset`, { method: 'POST' }),
   /** Starts the release: the worker packs the codebase with the PO/BA lockers, then archives the project. */
   releaseProject: (projectId: string) =>
     apiFetch<{ project: Project; dispatched: boolean; hint?: string }>(

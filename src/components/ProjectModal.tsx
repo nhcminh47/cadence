@@ -1,6 +1,6 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { X } from 'lucide-react';
-import type { Project } from '../shared/types.ts';
+import type { CostLimits, Project } from '../shared/types.ts';
 import { workspaceApi } from '../lib/api.ts';
 
 interface ProjectModalProps {
@@ -105,7 +105,7 @@ export function ProjectModal({ project, existingKeys, onClose, onSubmit }: Proje
         aria-modal="true"
         aria-label={editing ? 'Edit project' : 'Create project'}
         onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-md rounded-lg border border-slate-200 bg-white shadow-xl dark:border-slate-800 dark:bg-slate-900"
+        className="max-h-[calc(100dvh-2rem)] w-full max-w-md overflow-y-auto rounded-lg border border-slate-200 bg-white shadow-xl dark:border-slate-800 dark:bg-slate-900"
       >
         <div className="flex items-center justify-between border-b border-slate-200 px-6 py-4 dark:border-slate-800">
           <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
@@ -210,6 +210,7 @@ export function ProjectModal({ project, existingKeys, onClose, onSubmit }: Proje
           </div>
 
           {editing && current && <SpecGatePanel key={current.id} project={current} onError={setError} />}
+          {editing && current && <CostLimitsPanel key={current.id} project={current} onError={setError} />}
           {editing && current && (
             <div className="rounded-md border border-slate-200 p-3 dark:border-slate-800">
               <span className="block text-xs font-medium text-slate-600 dark:text-slate-400">Release &amp; archive</span>
@@ -306,5 +307,104 @@ function SpecGatePanel({ project, onError }: { project: Project; onError: (messa
           : 'Off: specs and QC evidence are free text, as before.'}
       </p>
     </div>
+  );
+}
+
+
+const COST_FIELDS = [
+  ['ticketTokens', 'Ticket tokens', 1, 1], ['ticketUsd', 'Ticket USD', 0.01, 0.01],
+  ['epicTokens', 'Epic tokens', 1, 1], ['epicUsd', 'Epic USD', 0.01, 0.01],
+  ['maxReworkRounds', 'Rework rounds', 0, 1],
+] as const;
+
+function CostLimitsPanel({ project, onError }: { project: Project; onError: (message: string | null) => void }) {
+  const [config, setConfig] = useState<{ active: boolean; workerEnabled: boolean; limits: CostLimits | null } | null>(null);
+  const [fields, setFields] = useState<Partial<Record<keyof CostLimits, string>>>({});
+  const [nextActive, setNextActive] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [saved, setSaved] = useState(false);
+  useEffect(() => {
+    let disposed = false;
+    workspaceApi.getProjectCostLimits(project.id).then((config) => {
+      if (disposed) return;
+      setConfig(config);
+      setNextActive(config.active);
+      setFields(Object.fromEntries(COST_FIELDS.map(([key]) => [key, config.limits?.[key]?.toString() ?? ''])));
+    }).catch((err) => {
+      if (!disposed) onError(err instanceof Error ? err.message : 'Could not load cost limits.');
+    });
+    return () => { disposed = true; };
+  }, [project.id, onError]);
+
+  async function save() {
+    if (!config) return;
+    onError(null);
+    setSaved(false);
+    const limits: CostLimits = {};
+    for (const [key, label, min, step] of COST_FIELDS) {
+      const raw = fields[key]?.trim();
+      if (!raw) continue;
+      const value = Number(raw);
+      if (!Number.isFinite(value) || value < min || (step === 1 ? !Number.isInteger(value) : Number(value.toFixed(2)) !== value)) {
+        onError(`Enter a valid ${label.toLowerCase()} limit (minimum ${min}).`);
+        return;
+      }
+      limits[key] = value;
+    }
+    if (nextActive && !Object.keys(limits).length) {
+      onError('Enter at least one limit to enable protection.');
+      return;
+    }
+    if (nextActive && !config.active && !window.confirm(
+      'Enable cost protection? The upgraded n8n workflow must already use a dedicated n8n credential. Older workers will not claim tasks in this project.'
+    )) return;
+    setBusy(true);
+    try {
+      const result = await workspaceApi.setProjectCostLimits(project.id, limits, nextActive);
+      setConfig({ ...config, active: Boolean(result.project.costLimitsActive), limits: result.project.costLimits ?? null });
+      setSaved(true);
+    } catch (err) {
+      onError(err instanceof Error ? err.message : 'Could not save cost limits.');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  if (!config) return null;
+  return (
+    <section aria-label="Cost limits" className="space-y-2 rounded-md border border-slate-200 p-3 dark:border-slate-800">
+      <label className="flex items-center justify-between gap-3 text-xs font-medium">
+        <span>Cost &amp; rework limits</span>
+        <input type="checkbox" checked={nextActive}
+          disabled={busy || Boolean(project.archivedAt) || (!config.workerEnabled && !config.active)}
+          onChange={(e) => { setNextActive(e.target.checked); setSaved(false); }}
+          aria-label="Enable cost protection for this project" />
+      </label>
+      <p className="text-[11px] text-slate-500 dark:text-slate-400">
+        {config.workerEnabled
+          ? 'A start gate for the upgraded n8n worker, not a provider spending ceiling. Unknown required metrics hold future work.'
+          : 'Set CADENCE_N8N_COST_V2 and upgrade the n8n workflow before enabling.'}
+      </p>
+      <div className="grid grid-cols-2 gap-2">
+        {COST_FIELDS.map(([key, label, min, step]) => (
+          <label key={key} className="text-xs">
+            {label}
+            <input inputMode={step === 1 ? 'numeric' : 'decimal'} type="text" maxLength={18}
+              title={`Minimum ${min}`} value={fields[key] ?? ''} placeholder="Off"
+              disabled={busy || Boolean(project.archivedAt)}
+              onChange={(e) => { setFields((prev) => ({ ...prev, [key]: e.target.value })); setSaved(false); }}
+              className="mt-1 w-full rounded-md border border-slate-200 bg-transparent px-2 py-1 dark:border-slate-700" />
+          </label>
+        ))}
+      </div>
+      <div className="flex items-center gap-2">
+        <button type="button" disabled={busy || Boolean(project.archivedAt) || (nextActive && !config.workerEnabled)}
+          className="rounded-md border border-slate-300 px-3 py-1.5 text-xs disabled:opacity-50 dark:border-slate-700"
+          onClick={() => void save()}>
+          {busy ? 'Saving limits…' : 'Save limits'}
+        </button>
+        {saved && <span role="status" className="text-xs text-slate-500">Limits saved.</span>}
+      </div>
+    </section>
   );
 }
