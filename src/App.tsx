@@ -21,6 +21,7 @@ import { AgentUsageView } from './components/AgentUsageView.tsx';
 import { BacklogSprintsView } from './components/BacklogSprintsView.tsx';
 import { CreateTaskModal } from './components/CreateTaskModal.tsx';
 import { EpicCostView } from './components/EpicCostView.tsx';
+import { Experiments } from './components/Experiments.tsx';
 import { EpicDrawer } from './components/EpicDrawer.tsx';
 import { EpicsView } from './components/EpicsView.tsx';
 import { ProjectModal } from './components/ProjectModal.tsx';
@@ -29,11 +30,11 @@ import { ProjectsView } from './components/ProjectsView.tsx';
 import { SprintBoardView } from './components/SprintBoardView.tsx';
 import { TaskDrawer } from './components/TaskDrawer.tsx';
 import { VelocityView } from './components/VelocityView.tsx';
-import { epicReportApi, setSessionToken, useWorkspaceRealtime, workspaceApi } from './lib/api.ts';
+import { epicReportApi, experimentDashboardApi, setSessionToken, useWorkspaceRealtime, workspaceApi } from './lib/api.ts';
 import type { Project, Task, TaskStatus, TaskType } from './shared/types.ts';
 import { DEFAULT_TASK_STATUS, isDelivered } from './shared/workflow.ts';
 
-type ViewId = 'projects' | 'board' | 'backlog' | 'epics' | 'epic-cost' | 'velocity' | 'usage' | 'accounts' | 'agents';
+type ViewId = 'projects' | 'board' | 'backlog' | 'epics' | 'epic-cost' | 'velocity' | 'usage' | 'experiments' | 'accounts' | 'agents';
 
 const SELECTED_PROJECT_STORAGE_KEY = 'cadence:selected-project';
 
@@ -53,6 +54,7 @@ const NAV_ITEMS: { id: ViewId; label: string; icon: typeof Kanban }[] = [
   { id: 'epic-cost', label: 'Epic Cost & Forecast', icon: BarChart3 },
   { id: 'velocity', label: 'Velocity & Insights', icon: Activity },
   { id: 'usage', label: 'Agent Usage', icon: Gauge },
+  { id: 'experiments', label: 'Experiments', icon: Gauge },
   { id: 'accounts', label: 'Agent Accounts', icon: KeyRound },
   { id: 'agents', label: 'Agent & n8n Pipelines', icon: Terminal },
 ];
@@ -547,6 +549,10 @@ export default function App() {
                   members={state.members}
                   darkMode={darkMode}
                 />
+              )}
+
+              {activeView === 'experiments' && currentProjectId && (
+                <Experiments projectId={currentProjectId} api={experimentDashboardApi} />
               )}
 
               {activeView === 'usage' && (

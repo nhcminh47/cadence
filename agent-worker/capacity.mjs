@@ -66,8 +66,8 @@ const probes = { codex, agy };
 // The CLIs a run may be moved between. A run on a CLI outside the pool stays on that CLI and only
 // picks among its accounts; Claude Code is outside by default, as it always was.
 export const pool = (process.env.CADENCE_BALANCE_CLIS || 'codex,agy').split(',').map(s => s.trim()).filter(c => clis.includes(c));
-const candidates = (accounts, preferred) =>
-  accounts.filter(a => (pool.includes(preferred) ? pool.includes(a.cli) : a.cli === preferred));
+const candidates = (accounts, preferred, pinCli = false) =>
+  accounts.filter(a => (!pinCli && pool.includes(preferred) ? pool.includes(a.cli) : a.cli === preferred));
 
 // Below this remaining percentage a window counts as exhausted.
 const minQuota = Number(process.env.CADENCE_MIN_QUOTA ?? 1);
@@ -107,7 +107,7 @@ export function eligible(a, context = {}, now = Date.now()) {
 // ties favour the requested CLI, then the default account.
 export function choose(accounts, preferred, exclude = [], context = {}, now = Date.now()) {
   let best = null, bestKey = null;
-  for (const a of candidates(accounts, preferred)) {
+  for (const a of candidates(accounts, preferred, context.pinCli)) {
     if (exclude.includes(a.key) || exclude.includes(a.cli) || !eligible(a, context, now) || pausedUntil(a, now) > now) continue;
     const values = [a.short, a.week].map(w => w?.remaining).filter(Number.isFinite);
     const rank = values.length ? Math.min(...values) / (1 + a.active) : -a.active;
@@ -120,7 +120,7 @@ export function choose(accounts, preferred, exclude = [], context = {}, now = Da
 
 // The earliest time an account (not excluded, usable for this run) is expected to take work again.
 export function nextFree(accounts, exclude = [], context = {}, now = Date.now(), preferred = pool[0]) {
-  const times = candidates(accounts, preferred).filter(a => !exclude.includes(a.key) && !exclude.includes(a.cli) && a.enabled && a.loggedIn !== false &&
+  const times = candidates(accounts, preferred, context.pinCli).filter(a => !exclude.includes(a.key) && !exclude.includes(a.cli) && a.enabled && a.loggedIn !== false &&
       eligible({ ...a, active: 0 }, context, now))
     .map(a => Math.max(pausedUntil(a, now), a.maxJobs > 0 && a.active >= a.maxJobs ? now + 30000 : 0));
   return times.length ? Math.min(...times) : now + retryMs;
@@ -213,7 +213,7 @@ function monitor() {
     await ready;
     if (url.pathname === '/reserve') {
       const exclude = (url.searchParams.get('exclude') || '').split(',').filter(Boolean);
-      const context = { project: url.searchParams.get('project') || '', role: url.searchParams.get('role') || '' };
+      const context = { project: url.searchParams.get('project') || '', role: url.searchParams.get('role') || '', pinCli: url.searchParams.get('pinCli') === '1' };
       const current = snapshot();
       const held = jobs.get(pid);
       const pick = held ?? choose(current, cli, exclude, context)?.key;
