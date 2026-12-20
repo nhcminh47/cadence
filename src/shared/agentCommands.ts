@@ -190,7 +190,14 @@ export function buildN8nWorkflowJson(
       {
         parameters: {
           conditions: {
-            boolean: [{ value1: '={{ $json.claimed }}', value2: true }],
+            options: { caseSensitive: true, leftValue: '', typeValidation: 'strict', version: 1 },
+            conditions: [{
+              id: 'cadence-claim-confirmed',
+              leftValue: '={{ $json.claimed === true }}',
+              rightValue: '',
+              operator: { type: 'boolean', operation: 'true', singleValue: true },
+            }],
+            combinator: 'and',
           },
         },
         id: 'if-claimed',

@@ -15,6 +15,16 @@ for (const workflow of [saved, generated]) {
   assert.match(String(completion.parameters.jsonBody), /lastAgentRun\?\.workflowRunId/);
   assert.match(String(completion.parameters.jsonBody), /costWorkerProtocol: "cadence-cost-v2"/);
   assert.doesNotMatch(String(completion.parameters.jsonBody), /workerTokenId/);
-  assert.match(JSON.stringify(gate.parameters), /claimed/);
+  assert.equal((gate as typeof gate & { typeVersion: number }).typeVersion, 2);
+  assert.deepEqual(gate.parameters.conditions, {
+    options: { caseSensitive: true, leftValue: '', typeValidation: 'strict', version: 1 },
+    conditions: [{
+      id: 'cadence-claim-confirmed',
+      leftValue: '={{ $json.claimed === true }}',
+      rightValue: '',
+      operator: { type: 'boolean', operation: 'true', singleValue: true },
+    }],
+    combinator: 'and',
+  });
 }
 console.log('PASS checked-in and generated cost worker claim/finish protocol wiring');
