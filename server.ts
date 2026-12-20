@@ -22,6 +22,7 @@ import type {
   CliCapacity,
   AgentCliKind,
   AgentRunUsage,
+  CostLimits,
   EpicState,
   FindingSeverity,
   FindingState,
@@ -78,6 +79,10 @@ import {
 dotenv.config();
 
 const PORT = 3000;
+const COST_WORKER_PROTOCOL = 'cadence-cost-v2';
+const COST_CLAIM_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const COST_WORKFLOW_ID = /^[A-Za-z0-9_-]{1,60}$/;
+const costWorkerEnabled = () => process.env.CADENCE_N8N_COST_V2?.trim() === 'true';
 const REALTIME_SESSION_COOKIE = 'cadence_realtime_session';
 const VALID_STATUSES = new Set<TaskStatus>(TASK_STATUS_IDS);
 const VALID_PRIORITIES = new Set<TaskPriority>(['low', 'medium', 'high', 'urgent']);
@@ -220,6 +225,27 @@ function parseRunUsage(value: unknown): AgentRunUsage | undefined {
     usage.totalTokens = (usage.inputTokens ?? 0) + (usage.outputTokens ?? 0);
   }
   return Object.keys(usage).length > 0 ? usage : undefined;
+}
+
+function parseCostLimits(value: unknown): CostLimits | null {
+  if (value === null || value === undefined) return null;
+  if (typeof value !== 'object' || Array.isArray(value)) throw new HttpError(400, 'Cost limits must be an object.');
+  const limits: CostLimits = {};
+  for (const [key, amount] of Object.entries(value)) {
+    const dollars = key === 'ticketUsd' || key === 'epicUsd';
+    const tokens = key === 'ticketTokens' || key === 'epicTokens';
+    const rounds = key === 'maxReworkRounds';
+    if (!dollars && !tokens && !rounds) throw new HttpError(400, `Unknown cost limit ${key}.`);
+    if (amount === null) continue;
+    const min = dollars ? 0.01 : tokens ? 1 : 0;
+    const max = dollars ? 1e6 : tokens ? 1e12 : 100;
+    if (typeof amount !== 'number' || !Number.isFinite(amount) || amount < min || amount > max ||
+        (dollars ? Number(amount.toFixed(2)) !== amount : !Number.isInteger(amount))) {
+      throw new HttpError(400, `Invalid ${key} limit (${min}–${max}${dollars ? ', cents only' : ', whole numbers only'}).`);
+    }
+    limits[key] = amount;
+  }
+  return Object.keys(limits).length ? limits : null;
 }
 
 function parseStoryPoints(value: unknown): number | undefined {
@@ -475,6 +501,9 @@ async function startServer() {
       res.status(403).json({ error: 'Invalid or revoked Agent API Token.' });
       return;
     }
+
+    // Only stored n8n-scoped credentials can own a v2 claim; generic/environment agents stay v1.
+    if (result.tokenScope === 'n8n' && result.tokenId) res.locals.costWorkerTokenId = result.tokenId;
 
     // Enforce HMAC-SHA256 verification on inbound n8n webhook when N8N_WEBHOOK_SECRET is configured
     const webhookSecret = process.env.N8N_WEBHOOK_SECRET?.trim();
@@ -1620,6 +1649,67 @@ async function startServer() {
     res.status(201).json({ project });
   }
 
+  async function handleCostWorkerCompletion(
+    req: Request, res: Response, existing: Task, event: string, usage: AgentRunUsage | undefined,
+    agentCli: AgentCliKind, summary: string, repoBranch: string
+  ) {
+    const workerTokenId = res.locals.costWorkerTokenId as string | undefined;
+    if (req.body?.costWorkerProtocol !== COST_WORKER_PROTOCOL || !workerTokenId) {
+      throw new HttpError(403, 'Protected completion needs the scoped n8n v2 worker credential.');
+    }
+    const claimId = req.body?.costClaimId;
+    const workflowRunId = req.body?.workflowRunId;
+    if (typeof claimId !== 'string' || !COST_CLAIM_UUID.test(claimId) ||
+        typeof workflowRunId !== 'string' || !COST_WORKFLOW_ID.test(workflowRunId)) {
+      throw new HttpError(400, 'Protected completion needs the original claim receipt and workflow run ID.');
+    }
+    if (event !== 'complete' && event !== 'failed') throw new HttpError(400, 'Protected callbacks only finish claims.');
+    const exitCode = req.body?.exitCode;
+    if (!Number.isInteger(exitCode) || exitCode < -2147483648 || exitCode > 2147483647 ||
+        (event === 'complete' && exitCode !== 0) || (event === 'failed' && exitCode === 0)) {
+      throw new HttpError(400, 'The protected completion event and exit code must agree.');
+    }
+    const skipped = event === 'failed' && exitCode === 75 && !usage && /No agent quota available/.test(summary);
+    let result;
+    try {
+      result = await store.finishCostedTask({
+        taskId: existing.id, claimId, workflowRunId, workerTokenId,
+        outcome: event === 'complete' ? 'succeeded' : skipped ? 'skipped' : 'failed',
+        exitCode, metrics: usage, repoBranch, summary,
+        actualCli: usage?.agentCli ?? (VALID_AGENTS.has(req.body?.agentCli) ? agentCli : undefined),
+      });
+    } catch (error) {
+      if (error instanceof Error && /does not match|not the active claim|Unknown protected task/.test(error.message)) {
+        throw new HttpError(409, 'The receipt does not match this task, worker credential or active run.');
+      }
+      throw error;
+    }
+    // The transactional RPC checks retries before making any state, telemetry or status-history change.
+    const updated = await store.findTask(result.task_id);
+    if (result.duplicate) {
+      res.json({ ok: true, duplicate: true, task: updated });
+      return;
+    }
+    if (!updated) throw new HttpError(404, 'Protected task no longer exists.');
+    const velocity = await broadcastTask('task:updated', updated);
+    roleBots.changed(existing, updated);
+    if (skipped) quotaHeld.set(updated.id, Math.max(Date.now() + 10 * 60_000, quotaPause()));
+    if (result.run_id) {
+      const run = await store.findAgentRun(result.run_id);
+      if (run) broadcast({ type: 'run:recorded', payload: run });
+    }
+    const activity = await recordActivity({
+      projectId: updated.projectId, actorName: 'n8n Local Runner', actorKind: 'n8n',
+      agentCli: updated.lastAgentRun?.agentCli ?? agentCli, taskKey: updated.key, taskId: updated.id,
+      action: skipped ? `No agent quota for ${updated.key}: re-queued until quota returns`
+        : `${updated.key} ${event === 'complete' ? 'finished -> In Review' : 'run failed'}`,
+      details: summary || `Workflow run ${workflowRunId}`,
+    });
+    res.json({ ok: true, task: updated, velocity, activity });
+    // One sibling per capped epic at a time. Deferred claims already use the queue retry loop.
+    void resumeAfterQuota();
+  }
+
   async function handleN8nWebhookEvent(req: Request, res: Response) {
     const event = sanitizeString(req.body?.event, 40);
     const finished = event === 'complete' || event === 'failed';
@@ -1644,6 +1734,13 @@ async function startServer() {
     const summary = sanitizeString(req.body?.summary, 600);
     const prUrl = sanitizeSafeUrl(req.body?.prUrl);
     const repoBranch = sanitizeString(req.body?.repoBranch, 100);
+    const protectedProject = (await store.findProject(existing.projectId))?.costLimitsActive === true;
+    // A receipt can be safely replayed after the project owner disables future protection.
+    // Protected tasks must never silently fall back to the legacy two-write completion.
+    if (protectedProject || req.body?.costClaimId !== undefined) {
+      await handleCostWorkerCompletion(req, res, existing, event, usage, agentCli, summary, repoBranch);
+      return;
+    }
     const reportedRunId = sanitizeString(req.body?.workflowRunId, 60);
     const activeRun = ['claimed', 'running'].includes(existing.pipelineState) ? existing.lastAgentRun : undefined;
     if (event !== 'assign' && reportedRunId && activeRun?.workflowRunId && reportedRunId !== activeRun.workflowRunId) {
@@ -1806,6 +1903,48 @@ async function startServer() {
     if (!project) throw new HttpError(404, 'Project not found.');
     broadcast({ type: 'project:updated', payload: { project } });
     res.json({ project });
+  }));
+
+  app.get('/api/workspace/projects/:id/cost-limits', requireWorkspaceAccess, route(async (req, res) => {
+    const project = await store.findProject(req.params.id);
+    if (!project) throw new HttpError(404, 'Project not found.');
+    res.json({ active: project.costLimitsActive === true, limits: project.costLimits ?? null, workerEnabled: costWorkerEnabled() });
+  }));
+
+  app.put('/api/workspace/projects/:id/cost-limits', requireWorkspaceAccess, route(async (req, res) => {
+    if (typeof req.body?.active !== 'boolean') throw new HttpError(400, 'active must be true or false.');
+    if (req.body.active && !costWorkerEnabled()) throw new HttpError(409, 'Enable the n8n v2 worker before protecting a project.');
+    const project = await store.findProject(req.params.id);
+    if (!project) throw new HttpError(404, 'Project not found.');
+    if (project.archivedAt) throw new HttpError(409, 'Archived projects cannot change cost limits.');
+    const limits = parseCostLimits(req.body?.limits);
+    try {
+      await store.configureCostLimits(project.id, limits, req.body.active);
+    } catch (err) {
+      if (err instanceof Error && /Finish active runs/.test(err.message)) {
+        throw new HttpError(409, 'Finish active runs before changing cost enforcement mode.');
+      }
+      if (err instanceof Error && /At least one cost or rework limit/.test(err.message)) {
+        throw new HttpError(400, 'Enter at least one cost or rework limit before turning protection on.');
+      }
+      throw err;
+    }
+    const updated = await store.findProject(project.id);
+    if (updated) broadcast({ type: 'project:updated', payload: { project: updated } });
+    res.json({ project: updated });
+  }));
+
+  app.post('/api/workspace/tasks/:idOrKey/cost-allowance/reset', requireWorkspaceAccess, route(async (req, res) => {
+    const task = await store.findTask(req.params.idOrKey);
+    if (!task) throw new HttpError(404, 'Task not found.');
+    const project = await store.findProject(task.projectId);
+    if (!project || project.archivedAt || !task.labels.some((l) => l === 'over-budget' || l === 'rework-cap')) {
+      throw new HttpError(409, 'Only a task with a cost-limit label in a non-archived project can reset its allowance.');
+    }
+    await store.resetTaskAllowance(task.id);
+    const updated = await store.findTask(task.id);
+    if (updated) await broadcastTask('task:updated', updated);
+    res.json({ task: updated });
   }));
 
   app.delete('/api/workspace/projects/:id', requireWorkspaceAccess, route(async (req, res) => {
@@ -2102,7 +2241,37 @@ async function startServer() {
       res.json({ claimed: false, task: null, reason: `No agent quota until ${new Date(pausedUntil).toISOString()}; the task stays queued.` });
       return;
     }
-    const claimed = await store.claimNextQueuedTask({ projectId: project?.id, agentCli, taskRef, workflowRunId });
+    if (project && target && project.id !== target.projectId) {
+      throw new HttpError(400, 'The task belongs to another project.');
+    }
+    const targetProject = target ? project ?? await store.findProject(target.projectId) : project;
+    let claimed: Awaited<ReturnType<typeof store.claimNextQueuedTask>>;
+    if (targetProject?.costLimitsActive) {
+      const workerTokenId = res.locals.costWorkerTokenId as string | undefined;
+      if (!costWorkerEnabled() || req.body?.costWorkerProtocol !== COST_WORKER_PROTOCOL || !workerTokenId) {
+        res.json({ claimed: false, task: null, reason: 'cost-worker-v2-required' });
+        return;
+      }
+      if (!target || typeof req.body?.workflowRunId !== 'string' || !COST_WORKFLOW_ID.test(req.body.workflowRunId)) {
+        throw new HttpError(400, 'Protected n8n claims require a specific task and a valid workflow run ID.');
+      }
+      const result = await store.claimCostedTask({
+        taskRef: target.id, agentCli, workflowRunId: req.body.workflowRunId, claimId: crypto.randomUUID(), workerTokenId,
+      });
+      if (!result?.claim_id || !result.agent_cli || !result.task_id) {
+        if (result?.blocked === 'epic-spend-in-flight') quotaHeld.set(target.id, Date.now() + 5_000);
+        if (result?.blocked && /^(ticket-|epic-(?:usd|tokens)$|rework-rounds$)/.test(result.blocked)) {
+          const updated = await store.findTask(target.id);
+          if (updated) await broadcastTask('task:updated', updated);
+        }
+        res.json({ claimed: false, task: null, reason: result?.blocked ?? 'no-task' });
+        return;
+      }
+      const task = await store.findTask(result.task_id);
+      claimed = task ? { task, agentCli: result.agent_cli } : null;
+    } else {
+      claimed = await store.claimNextQueuedTask({ projectId: project?.id, agentCli, taskRef, workflowRunId });
+    }
     if (!claimed) {
       res.json({ claimed: false, task: null });
       return;

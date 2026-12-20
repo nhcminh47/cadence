@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { Check, Copy, ExternalLink, Play, Trash2, X } from 'lucide-react';
+import { workspaceApi } from '../lib/api.ts';
 import { buildCliCommand } from '../shared/agentCommands.ts';
 import {
   AGENT_CLI_LABELS,
@@ -276,6 +277,9 @@ export function TaskDrawer({
           </div>
 
           <div>
+            {task.labels.some((label) => label === 'over-budget' || label === 'rework-cap') && (
+              <CostAllowanceReset key={task.id} task={task} />
+            )}
             <span className="block text-xs font-medium text-slate-600 dark:text-slate-400">Labels</span>
             <div className="mt-1.5">
               <LabelPicker value={labels} onChange={setLabels} />
@@ -619,4 +623,28 @@ function TaskUsage({ runs }: { runs: AgentRun[] }) {
       </ul>
     </div>
   );
+}
+
+function CostAllowanceReset({ task }: { task: Task }) {
+  const [state, setState] = useState('');
+  const [busy, setBusy] = useState(false);
+  async function reset() {
+    if (!window.confirm('Grant this task a new cost allowance? Existing usage stays in the audit history.')) return;
+    setBusy(true);
+    try {
+      await workspaceApi.resetTaskAllowance(task.id);
+      setState('Allowance reset. Queue again when ready.');
+    } catch (error) {
+      setState(error instanceof Error ? error.message : 'Could not reset the allowance.');
+    } finally {
+      setBusy(false);
+    }
+  }
+  return <div className="mb-2 rounded-md border border-amber-500/40 p-2 text-xs">
+    <p>This task has a cost or rework limit label. It blocks new runs while cost protection is enabled.</p>
+    <button type="button" disabled={busy} className="mt-1 underline disabled:opacity-60" onClick={() => void reset()}>
+      {busy ? 'Resetting…' : 'Reset allowance'}
+    </button>
+    {state && <p role="status">{state}</p>}
+  </div>;
 }

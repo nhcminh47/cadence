@@ -22,6 +22,14 @@ export type AssigneeKind = 'human' | 'agent';
 export type PipelineState = 'idle' | 'queued' | 'claimed' | 'running' | 'completed' | 'failed';
 export type SprintStatus = 'planned' | 'active' | 'completed';
 
+export interface CostLimits {
+  ticketTokens?: number | null;
+  ticketUsd?: number | null;
+  epicTokens?: number | null;
+  epicUsd?: number | null;
+  maxReworkRounds?: number | null;
+}
+
 export interface Project {
   id: string;
   key: string;
@@ -31,6 +39,8 @@ export interface Project {
   repoPath: string;
   /** Whether agent status changes and QC are gated by a complete spec. */
   specGate: boolean;
+  costLimitsActive?: boolean;
+  costLimits?: CostLimits | null;
   createdAt: string;
   /** Set when a human asked to release and archive the project; the worker is packing it. */
   releaseRequestedAt?: string;
@@ -77,6 +87,8 @@ export interface AgentRunMeta {
   summary?: string;
   exitCode?: number;
   workflowRunId?: string;
+  /** Server-generated receipt, owned by the authenticated n8n v2 credential. */
+  costClaimId?: string;
   usage?: AgentRunUsage;
   /** Set when the run is claimed: a first implementation or rework after review / a merge conflict. */
   phase?: RunPhase;

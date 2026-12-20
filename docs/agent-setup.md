@@ -235,3 +235,7 @@ curl -fsS $CADENCE/api/v1/tasks/$KEY -H "Authorization: Bearer $CADENCE_TOKEN" |
 | `failed`, exit 127 | That CLI is not installed in the worker. | Rebuild the worker. |
 | `failed`, exit 75 | The same task was already running. | Wait, then move it again. |
 | A project's tasks never move between stages | Its role bots do not exist; bots are per project. | [docs/bots.md](bots.md). |
+
+## Optional: n8n cost protection
+
+See [Protected n8n cost claims](n8n-cost-claims.md) for the workflow upgrade, dedicated token, opt-in and recovery steps. Existing workers remain unchanged until protection is enabled for a project.

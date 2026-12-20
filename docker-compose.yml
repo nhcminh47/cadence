@@ -17,6 +17,7 @@ services:
       # Optional: set a static Bearer token for local n8n / CLI agents
       AGENT_API_TOKEN: ${AGENT_API_TOKEN:-}
       # Optional: enforce X-Signature-256 HMAC verification on /api/v1/webhooks/n8n
+      CADENCE_N8N_COST_V2: ${CADENCE_N8N_COST_V2:-false}
       N8N_WEBHOOK_SECRET: ${N8N_WEBHOOK_SECRET:-}
       # Optional: n8n Webhook trigger the dashboard calls when an agent task is moved/assigned
       N8N_DISPATCH_WEBHOOK_URL: ${N8N_DISPATCH_WEBHOOK_URL:-}

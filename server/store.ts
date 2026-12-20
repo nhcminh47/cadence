@@ -38,6 +38,14 @@ import { computeVelocity, hydrateSprints } from './metrics.ts';
 import { DEFAULT_TASK_STATUS, isDelivered } from '../src/shared/workflow.ts';
 import { createSeedData } from './seed.ts';
 
+import {
+  claimCostedTask,
+  finishCostedTask,
+  resetProtectedTaskAllowance,
+  setWorkspaceCostLimits,
+  type CostLimits,
+} from './costClaims.ts';
+
 export type TokenScope = AgentCliKind | 'n8n' | 'all';
 
 export interface TaskPatch {
@@ -142,6 +150,8 @@ const toProject = (r: Row): Project => ({
   description: r.description ?? '',
   repoPath: r.repo_path ?? '',
   specGate: r.spec_gate === true,
+  costLimitsActive: r.cost_limits_active === true,
+  costLimits: r.limits ?? null,
   createdAt: r.created_at,
   ...(r.release_requested_at ? { releaseRequestedAt: r.release_requested_at } : {}),
   ...(r.archived_at ? { archivedAt: r.archived_at } : {}),
@@ -629,7 +639,7 @@ export class WorkspaceStore {
     return rows.length > 0;
   }
 
-  public async verifyExternalToken(rawToken: string): Promise<{ valid: boolean; tokenName?: string }> {
+  public async verifyExternalToken(rawToken: string): Promise<{ valid: boolean; tokenName?: string; tokenId?: string; tokenScope?: TokenScope }> {
     if (!rawToken || rawToken.length > 256) return { valid: false };
     const candidateHash = hashSecret(rawToken);
     const envToken = process.env.AGENT_API_TOKEN?.trim();
@@ -642,10 +652,10 @@ export class WorkspaceStore {
         .from('api_tokens')
         .update({ last_used_at: new Date().toISOString() })
         .eq('token_hash', candidateHash)
-        .select('name'),
+        .select('id, name, agent_cli'),
       'Verify token'
     );
-    return rows[0] ? { valid: true, tokenName: rows[0].name } : { valid: false };
+    return rows[0] ? { valid: true, tokenName: rows[0].name, tokenId: rows[0].id, tokenScope: rows[0].agent_cli } : { valid: false };
   }
 
   // ---- Tasks ----
@@ -878,8 +888,7 @@ export class WorkspaceStore {
   }
 
   // ---- Agent run telemetry ----
-  public async recordAgentRun(input: Omit<AgentRun, 'id'>): Promise<AgentRun> {
-    const run: AgentRun = { ...input, id: shortId('run') };
+  private estimateUsageCost(run: Pick<AgentRun, 'model' | 'inputTokens' | 'cachedInputTokens' | 'outputTokens' | 'costUsd'>) {
     if (this.prices === undefined) {
       this.prices = [];
       const file = process.env.CADENCE_PRICES?.trim();
@@ -891,9 +900,36 @@ export class WorkspaceStore {
         }
       }
     }
-    const row = { ...fromAgentRun(run), est_cost_usd: run.costUsd === undefined ? estimateRunCost(this.prices, run) ?? null : null };
+    return run.costUsd === undefined ? estimateRunCost(this.prices, run) : undefined;
+  }
+
+  public async recordAgentRun(input: Omit<AgentRun, 'id'>): Promise<AgentRun> {
+    const run: AgentRun = { ...input, id: shortId('run') };
+    const row = { ...fromAgentRun(run), est_cost_usd: this.estimateUsageCost(run) ?? null };
     const rows = must(await this.db.from('agent_runs').insert(row).select('*'), 'Record agent run');
     return rows[0] ? toAgentRun(rows[0]) : run;
+  }
+
+  public async findAgentRun(id: string): Promise<AgentRun | null> {
+    const row = must(await this.db.from('agent_runs').select('*').eq('id', id).maybeSingle(), 'Find agent run');
+    return row ? toAgentRun(row) : null;
+  }
+
+  public claimCostedTask(input: Parameters<typeof claimCostedTask>[1]) {
+    return claimCostedTask(this.db, input);
+  }
+
+  public finishCostedTask(input: Omit<Parameters<typeof finishCostedTask>[1], 'estimatedCostUsd'>) {
+    const estimatedCostUsd = input.outcome !== 'skipped' && input.metrics ? this.estimateUsageCost(input.metrics) : undefined;
+    return finishCostedTask(this.db, { ...input, estimatedCostUsd });
+  }
+
+  public configureCostLimits(projectId: string, limits: CostLimits | null, active: boolean) {
+    return setWorkspaceCostLimits(this.db, projectId, limits, active);
+  }
+
+  public resetTaskAllowance(taskId: string) {
+    return resetProtectedTaskAllowance(this.db, taskId);
   }
 
   public async listAgentRuns(options: { projectId?: string; taskRef?: string; botRole?: BotRole; kind?: 'task' | 'bot'; phase?: RunPhase; limit?: number } = {}): Promise<AgentRun[]> {
