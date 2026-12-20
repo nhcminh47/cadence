@@ -209,6 +209,7 @@ export function ProjectModal({ project, existingKeys, onClose, onSubmit }: Proje
             </p>
           </div>
 
+          {editing && current && <SpecGatePanel key={current.id} project={current} onError={setError} />}
           {editing && current && (
             <div className="rounded-md border border-slate-200 p-3 dark:border-slate-800">
               <span className="block text-xs font-medium text-slate-600 dark:text-slate-400">Release &amp; archive</span>
@@ -265,6 +266,45 @@ export function ProjectModal({ project, existingKeys, onClose, onSubmit }: Proje
           </div>
         </form>
       </div>
+    </div>
+  );
+}
+
+/** The spec & TDD gate of the project (docs/spec-tdd.md). Saves at once. */
+function SpecGatePanel({ project, onError }: { project: Project; onError: (message: string | null) => void }) {
+  const [enabled, setEnabled] = useState(project.specGate);
+  const [busy, setBusy] = useState(false);
+
+  async function toggle(next: boolean) {
+    setBusy(true);
+    onError(null);
+    try {
+      const { project: updated } = await workspaceApi.updateProject(project.id, { specGate: next });
+      setEnabled(updated.specGate);
+    } catch (err) {
+      onError(err instanceof Error ? err.message : 'Could not change the spec gate.');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="rounded-md border border-slate-200 p-3 dark:border-slate-800">
+      <label className="flex items-center justify-between gap-3">
+        <span className="text-xs font-medium text-slate-600 dark:text-slate-400">Spec &amp; TDD gate</span>
+        <input
+          type="checkbox"
+          checked={enabled}
+          disabled={busy || Boolean(project.archivedAt)}
+          onChange={(e) => void toggle(e.target.checked)}
+          aria-label="Gate this project's tickets on their spec"
+        />
+      </label>
+      <p className="mt-1 text-[11px] leading-snug text-slate-500 dark:text-slate-400">
+        {enabled
+          ? 'Agents move a ticket to Ready only with a goal, acceptance criteria numbered AC-1, AC-2, … and a TDD Red test (not needed with tdd-exempt). A QC pass must show every criterion passing. You are not gated on the board.'
+          : 'Off: specs and QC evidence are free text, as before.'}
+      </p>
     </div>
   );
 }

@@ -31,7 +31,7 @@ Do this on a scheduled run, and on any run where a note below is missing. Use li
 For each `backlog` ticket, oldest and highest priority first, read the code it touches, then `cadence_update_task` with:
 
 - **description** (at most 2000 characters, Markdown):
-  `## Goal` (one sentence), `## Use case` (the note title and the flow it serves), `## Target files` (paths), `## Acceptance criteria` (numbered, each one testable, the use case's failure and edge flows included), `## TDD` (Red: the failing test to write first; Green: the minimal change; Refactor: what to tidy).
+  `## Goal` (one sentence), `## Use case` (the note title and the flow it serves), `## Target files` (paths), `## Acceptance criteria` (stable ids like `AC-1.`, each one testable, the use case's failure and edge flows included), `## TDD` (Red: the failing test to write first; Green: the minimal change; Refactor: what to tidy).
 - **labels**: exactly one lane and one or two origins.
   - `code-only` only when **every** acceptance criterion can be verified by tests or CI in a Linux container with no GPU, no Docker, no physical device and no live external service.
   - Otherwise use the human lane that fits: `device-test` (phone, physical screen, on-device performance, playtest), `gpu-required` (GPU models or services), `data-only` (production data, gold sets), `n8n-live` (live n8n workflows), `ops` (rebuilding images, restarting containers).

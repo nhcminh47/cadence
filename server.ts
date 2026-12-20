@@ -10,8 +10,11 @@ import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/
 import { createCadenceMcpServer } from './server/mcp.ts';
 import { registerWorkerAccountRoutes } from './server/workerAccounts.ts';
 import { buildAgentPrompt, buildCliCommand, buildN8nWorkflowJson } from './src/shared/agentCommands.ts';
+import { acceptanceSignature, coversSpec, parseSpec, qcPassCoversCommit, specGaps, unmetCriteria } from './src/shared/spec.ts';
 import { AGENT_CLIS } from './src/shared/usage.ts';
 import type {
+  AcceptanceResult,
+  TddEvidence,
   AccountCapacity,
   AgentCapacity,
   CliCapacity,
@@ -251,6 +254,53 @@ function withLabels(labels: string[], add: string[], remove: string[]): string[]
   const kept = labels.filter((l) => !remove.includes(l) && !add.includes(l));
   return sanitizeLabels([...kept, ...add]);
 }
+
+const AC_ID = /^AC-\d{1,3}$/i;
+
+/** QC's result per acceptance criterion: [{ id: "AC-1", result: "pass" | "fail", test?, evidence? }]. */
+function parseAcceptanceResults(value: unknown): AcceptanceResult[] {
+  if (value === undefined || value === null) return [];
+  if (!Array.isArray(value)) throw new HttpError(400, 'acceptance must be a list of { id, result, test?, evidence? }.');
+  if (value.length > MAX_FINDINGS) throw new HttpError(400, `At most ${MAX_FINDINGS} acceptance results per review.`);
+  const seen = new Set<string>();
+  return value.map((item, i) => {
+    const a = (item && typeof item === 'object' ? item : {}) as Record<string, unknown>;
+    const id = sanitizeString(a.id, 12).toUpperCase();
+    if (!AC_ID.test(id)) throw new HttpError(400, `acceptance[${i}].id must be an AC id such as AC-1.`);
+    if (seen.has(id)) throw new HttpError(400, `acceptance lists ${id} twice.`);
+    seen.add(id);
+    if (a.result !== 'pass' && a.result !== 'fail') throw new HttpError(400, `acceptance[${i}].result must be "pass" or "fail".`);
+    const test = sanitizeString(a.test, 300);
+    const evidence = sanitizeString(a.evidence, 2000);
+    return { id, result: a.result, ...(test ? { test } : {}), ...(evidence ? { evidence } : {}) };
+  });
+}
+
+/** QC's TDD evidence: { redCommit, command, redResult, greenResult, note? }; absent when not sent. */
+function parseTddEvidence(value: unknown): TddEvidence | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== 'object' || Array.isArray(value)) {
+    throw new HttpError(400, 'tdd must be { redCommit, command, redResult, greenResult, note? }.');
+  }
+  const t = value as Record<string, unknown>;
+  const redCommit = sanitizeString(t.redCommit, 64);
+  if (!COMMIT_SHA_PATTERN.test(redCommit)) throw new HttpError(400, 'tdd.redCommit must be the hex id of the "<KEY> red:" commit.');
+  const command = sanitizeString(t.command, 300);
+  if (!command) throw new HttpError(400, 'tdd.command is required: the test command run at both commits.');
+  const result = (v: unknown, field: string) => {
+    if (v !== 'fail' && v !== 'pass') throw new HttpError(400, `tdd.${field} must be "fail" or "pass".`);
+    return v;
+  };
+  const note = sanitizeString(t.note, 1000);
+  return {
+    redCommit,
+    command,
+    redResult: result(t.redResult, 'redResult'),
+    greenResult: result(t.greenResult, 'greenResult'),
+    ...(note ? { note } : {}),
+  };
+}
+
 
 function parseFinding(value: unknown, index: number): FindingInput & { spinOff: boolean } {
   if (!value || typeof value !== 'object') throw new HttpError(400, `findings[${index}] must be an object.`);
@@ -843,6 +893,12 @@ async function startServer() {
           `${task.key} needs a passing audit and a passing QC review before Ready to Merge (latest audit: ${latest.audit?.verdict ?? 'none'}, QC: ${latest.qc?.verdict ?? 'none'}). Record them with cadence_add_review.`
         );
       }
+      if (!coversSpec(latest.qc, task)) throw new HttpError(409, `${task.key} needs a QC pass for spec revision ${task.specRevision ?? 1}.`);
+      if ((task.specRevision ?? 1) > 1 || (await store.findProject(task.projectId))?.specGate) {
+        if (!qcPassCoversCommit(latest.qc, latest.audit.commitSha, task)) {
+          throw new HttpError(409, `${task.key} needs passing audit and current QC at the same identified commit.`);
+        }
+      }
       return;
     }
     if (REVIEW_STATUSES.has(from) && order(to) < order(from)) {
@@ -855,6 +911,22 @@ async function startServer() {
         );
       }
     }
+  }
+
+  /**
+   * The spec gate (projects with specGate on, docs/spec-tdd.md): an agent takes a ticket out of the
+   * backlog only with a complete spec: a goal, acceptance criteria with AC ids, and a TDD Red test
+   * (not needed with tdd-exempt). Humans in the dashboard are not gated.
+   */
+  async function assertSpecGate(projectId: string, description: string, labels: string[], key: string): Promise<void> {
+    const project = await store.findProject(projectId);
+    if (!project?.specGate) return;
+    const gaps = specGaps(description, labels);
+    if (gaps.length === 0) return;
+    throw new HttpError(
+      409,
+      `${key} leaves the backlog only with a complete spec (spec gate of ${project.key}). Missing: ${gaps.join('; ')}. Write them into the description, or label the ticket tdd-exempt if it needs no test.`
+    );
   }
 
   /** Creates the backlog bug a finding is spun off into, linked back to its ticket. */
@@ -917,6 +989,31 @@ async function startServer() {
     const rawFindings: unknown[] = Array.isArray(req.body?.findings) ? req.body.findings : [];
     if (rawFindings.length > MAX_FINDINGS) throw new HttpError(400, `At most ${MAX_FINDINGS} findings per review.`);
     const findings = rawFindings.map(parseFinding);
+    // QC's result per criterion keeps the text it checked, so the board can tell which ones changed since.
+    const criteria = new Map(parseSpec(task.description).acceptance.map((c) => [c.id, c.text]));
+    const acceptance = parseAcceptanceResults(req.body?.acceptance).map((a) =>
+      criteria.has(a.id) ? { ...a, text: criteria.get(a.id)! } : a
+    );
+    const tdd = parseTddEvidence(req.body?.tdd);
+    const specRevision = task.specRevision ?? 1;
+    const checkedRevision = req.body?.specRevision;
+    if (checkedRevision !== undefined && checkedRevision !== null && (!Number.isInteger(checkedRevision) || checkedRevision < 1)) {
+      throw new HttpError(400, 'specRevision must be the ticket\'s spec revision (a whole number from 1).');
+    }
+    // Past revision 1, a pass must say which criteria it checked: without it, the server cannot tell a
+    // check of the old criteria (an older QC client) from one of the current ones.
+    if (kind === 'qc' && verdict === 'pass' && specRevision > 1 && typeof checkedRevision !== 'number') {
+      throw new HttpError(
+        400,
+        `${task.key} is at spec revision ${specRevision}: a QC pass must send specRevision, the revision whose acceptance criteria it checked. Read the ticket and send its current specRevision.`
+      );
+    }
+    if (kind === 'qc' && verdict === 'pass' && typeof checkedRevision === 'number' && checkedRevision !== specRevision) {
+      throw new HttpError(
+        409,
+        `${task.key}'s acceptance criteria changed while QC checked them (checked revision ${checkedRevision}, now ${specRevision}): read the ticket again and check the current criteria.`
+      );
+    }
     const kept = findings.filter((f) => !f.spinOff);
     if (verdict === 'pass' && kept.length > 0) {
       throw new HttpError(
@@ -926,6 +1023,25 @@ async function startServer() {
     }
     if (verdict === 'fail' && kept.length === 0) {
       throw new HttpError(400, 'A failing review needs at least one finding that stays on the ticket (spinOff false): it is what the Dev runner fixes.');
+    }
+
+    if (kind === 'qc' && verdict === 'pass') {
+      const project = await store.findProject(task.projectId);
+      const unmet = project?.specGate ? unmetCriteria(task.description, acceptance) : [];
+      if (unmet.length > 0) {
+        throw new HttpError(
+          400,
+          `A QC pass must show every acceptance criterion passing (spec gate of ${project!.key}); not shown passing: ${unmet.join(', ')}. Send acceptance: [{ id, result, test }] for each, or fail the review.`
+        );
+      }
+      if (project?.specGate && !task.labels.includes('tdd-exempt') && (tdd?.redResult !== 'fail' || tdd.greenResult !== 'pass')) {
+        throw new HttpError(
+          400,
+          tdd
+            ? `A QC pass needs the tests failing at the red commit and passing at HEAD (got red: ${tdd.redResult}, green: ${tdd.greenResult}). A test that passes before the change proves nothing: fail the review.`
+            : `A QC pass must carry TDD evidence (spec gate of ${project.key}): tdd: { redCommit, command, redResult: "fail", greenResult: "pass" }, from running the ticket's tests at its "${task.key} red:" commit and at HEAD. Label the ticket tdd-exempt if no test can check it.`
+        );
+      }
     }
 
     const reviewer = sanitizeString(req.body?.reviewer, 60) || REVIEW_LABEL[kind].reviewer;
@@ -950,6 +1066,9 @@ async function startServer() {
       summary: sanitizeString(req.body?.summary, 1000),
       evidence: sanitizeString(req.body?.evidence, 8000),
       findings: findings.map(({ spinOff: _spinOff, ...f }) => f),
+      acceptance,
+      tdd,
+      specRevision,
     });
     broadcast({ type: 'review:recorded', payload: review });
 
@@ -976,6 +1095,8 @@ async function startServer() {
       const audit = (await store.latestReviews(task.id)).audit;
       if (audit?.verdict !== 'pass') {
         statusNote = 'QC passed, but there is no passing audit yet: the ticket stays In Review.';
+      } else if ((specRevision > 1 || (await store.findProject(task.projectId))?.specGate) && !qcPassCoversCommit(review, audit.commitSha, task)) {
+        statusNote = 'QC and the audit must cover the same identified commit and current spec before Ready to Merge.';
       } else if (audit.commitSha && commitSha && audit.commitSha !== commitSha) {
         statusNote = `QC passed at ${commitSha.slice(0, 12)} but the passing audit is of ${audit.commitSha.slice(0, 12)}: the ticket stays In Review until the audit covers this commit.`;
       } else {
@@ -985,7 +1106,7 @@ async function startServer() {
       // QC may have passed this commit before the audit did (an audit fail, then a re-audit with no new
       // commit). QC skips a commit it already covers, so the audit has to complete the hand-off.
       const qc = (await store.latestReviews(task.id)).qc;
-      if (qc?.verdict === 'pass' && qc.commitSha && commitSha && qc.commitSha === commitSha) {
+      if (qcPassCoversCommit(qc, commitSha, task)) {
         patch.status = 'ready_to_merge';
         statusNote = `QC already passed at ${commitSha.slice(0, 12)}.`;
       }
@@ -994,7 +1115,7 @@ async function startServer() {
 
     let updated = task;
     if (Object.keys(patch).length > 0) {
-      updated = (await store.updateTask(task.id, patch, task)) ?? task;
+      updated = (await store.updateTask(task.id, patch, task, kind === 'qc' || patch.status === 'ready_to_merge')) ?? task;
       await broadcastTask('task:updated', updated);
     }
 
@@ -1106,6 +1227,10 @@ async function startServer() {
     }
     const projectId = sprint?.projectId ?? project!.id;
 
+    const status = isEpicType ? DEFAULT_TASK_STATUS : parseStatus(req.body?.status) ?? DEFAULT_TASK_STATUS;
+    if (!isEpicType && status !== 'backlog' && actor.kind !== 'human') {
+      await assertSpecGate(projectId, sanitizeString(req.body?.description, MAX_DESCRIPTION), sanitizeLabels(req.body?.labels), title);
+    }
     let assigneeId: string | null = null;
     if (typeof req.body?.assigneeId === 'string' && req.body.assigneeId.trim()) {
       const member = store.getMemberById(req.body.assigneeId.trim());
@@ -1120,7 +1245,7 @@ async function startServer() {
       title,
       description: sanitizeString(req.body?.description, isEpicType ? MAX_EPIC_DESCRIPTION : MAX_DESCRIPTION),
       // An epic's lifecycle is epicState; its status column stays at backlog.
-      status: isEpicType ? DEFAULT_TASK_STATUS : parseStatus(req.body?.status) ?? DEFAULT_TASK_STATUS,
+      status,
       priority: VALID_PRIORITIES.has(req.body?.priority) ? req.body.priority : 'medium',
       type,
       storyPoints: isEpicType ? 0 : parseStoryPoints(req.body?.storyPoints) ?? 3,
@@ -1261,9 +1386,22 @@ async function startServer() {
       if (patch.foundInTaskId === existing.id) throw new HttpError(400, 'A task cannot be found in itself.');
     }
 
+    const specChanged =
+      !wasEpic && existing.status !== 'backlog' && patch.description !== undefined &&
+      acceptanceSignature(patch.description) !== acceptanceSignature(existing.description);
+    if (specChanged) patch.specRevision = (existing.specRevision ?? 1) + 1;
+    // Never let a single update change its spec and rely on the old review to promote it.
     if (patch.status && patch.status !== existing.status && actor.kind !== 'human') {
+      if (specChanged && patch.status === 'ready_to_merge') {
+        throw new HttpError(409, 'Acceptance criteria changed: save the spec and obtain a fresh QC review before Ready to Merge.');
+      }
       await assertReviewGate(existing, patch.status, patch.labels ?? existing.labels);
+      if (existing.status === 'backlog') {
+        await assertSpecGate(existing.projectId, patch.description ?? existing.description, patch.labels ?? existing.labels, existing.key);
+      }
     }
+    const requeued = specChanged && existing.status === 'ready_to_merge' && (patch.status ?? existing.status) === 'ready_to_merge';
+    if (requeued) patch.status = 'in_review';
     if (patch.status && patch.status !== existing.status) {
       const labels = patch.labels ?? existing.labels;
       const kept = labelsOnEntering(patch.status, labels);
@@ -1289,11 +1427,23 @@ async function startServer() {
       };
     }
 
-    const updated = await store.updateTask(existing.id, patch, existing);
+    const updated = await store.updateTask(existing.id, patch, existing, patch.description !== undefined || patch.status !== undefined);
     if (!updated) throw new HttpError(404, 'Task not found.');
 
     const velocity = await broadcastTask('task:updated', updated);
-    roleBots.changed(existing, updated);
+    roleBots.changed(existing, updated, specChanged && updated.status === 'in_review' && updated.labels.includes('audit-passed'));
+    if (specChanged) {
+      await recordActivity({
+        projectId: updated.projectId,
+        actorName: actor.name,
+        actorKind: actor.kind,
+        agentCli: actor.agentCli,
+        action: `Spec of ${updated.key} changed after Ready (revision ${updated.specRevision ?? 1})`,
+        taskKey: updated.key,
+        taskId: updated.id,
+        details: requeued ? 'Back to In Review: QC checks the new criteria before Ready to Merge.' : 'Acceptance criteria changed.',
+      });
+    }
 
     const epicStateChanged = wasEpic && existing.epicState !== updated.epicState;
     const parentChanged = (existing.parentId ?? null) !== (updated.parentId ?? null);
@@ -1617,7 +1767,11 @@ async function startServer() {
   app.post('/api/workspace/projects', requireWorkspaceAccess, route((req, res) => handleCreateProject(req, res, WORKSPACE_USER)));
 
   app.patch('/api/workspace/projects/:id', requireWorkspaceAccess, route(async (req, res) => {
-    const patch: { name?: string; description?: string; repoPath?: string } = {};
+    const patch: { name?: string; description?: string; repoPath?: string; specGate?: boolean } = {};
+    if (req.body?.specGate !== undefined) {
+      if (typeof req.body.specGate !== 'boolean') throw new HttpError(400, 'specGate must be true or false.');
+      patch.specGate = req.body.specGate;
+    }
     if (req.body?.name !== undefined) {
       const name = sanitizeString(req.body.name, 80);
       if (!name) throw new HttpError(400, 'Project name cannot be empty.');
