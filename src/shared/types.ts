@@ -28,6 +28,8 @@ export interface Project {
   description: string;
   /** Repo folder under the agent worker's repos root (e.g. `audiobook-pipeline`); empty = the worker's default workspace. */
   repoPath: string;
+  /** Whether agent status changes and QC are gated by a complete spec. */
+  specGate: boolean;
   createdAt: string;
   /** Set when a human asked to release and archive the project; the worker is packing it. */
   releaseRequestedAt?: string;
@@ -143,6 +145,7 @@ export interface Task {
   prUrl: string;
   pipelineState: PipelineState;
   lastAgentRun?: AgentRunMeta;
+  specRevision?: number;
   /** The ticket whose review found this bug (a finding spun off, or a defect found after merge). */
   foundInTaskId?: string | null;
   /** The epic this ticket belongs to. Epics themselves have none. */
@@ -181,6 +184,29 @@ export interface ReviewFinding {
   updatedAt: string;
 }
 
+export interface AcceptanceResult {
+  /** "AC-1", as the ticket's spec numbers it. */
+  id: string;
+  result: 'pass' | 'fail';
+  /** The criterion's text when QC checked it (set by the server; absent on reviews from before V9). */
+  text?: string;
+  /** The test (or command) that shows it. */
+  test?: string;
+  evidence?: string;
+}
+
+/** QC's TDD evidence: the tests run at the test-first commit (must fail) and at the reviewed HEAD (must pass). */
+export interface TddEvidence {
+  /** The branch's "<KEY> red:" commit. */
+  redCommit: string;
+  /** The test command QC ran at both commits. */
+  command: string;
+  redResult: 'fail' | 'pass';
+  greenResult: 'fail' | 'pass';
+  /** Why the red run failed (the assertion), or what went wrong. */
+  note?: string;
+}
+
 /** One review run on a ticket: append-only, newest first in lists. */
 export interface TaskReview {
   id: string;
@@ -199,6 +225,9 @@ export interface TaskReview {
   evidence: string;
   createdAt: string;
   findings: ReviewFinding[];
+  acceptance: AcceptanceResult[];
+  tdd?: TddEvidence;
+  specRevision: number;
 }
 
 export interface BurndownPoint {

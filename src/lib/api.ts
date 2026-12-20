@@ -70,7 +70,7 @@ export const workspaceApi = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
-  updateProject: (projectId: string, patch: { name?: string; description?: string; repoPath?: string }) =>
+  updateProject: (projectId: string, patch: { name?: string; description?: string; repoPath?: string; specGate?: boolean }) =>
     apiFetch<{ project: Project }>(`/api/workspace/projects/${encodeURIComponent(projectId)}`, {
       method: 'PATCH',
       body: JSON.stringify(patch),

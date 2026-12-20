@@ -122,6 +122,8 @@ The task editor groups these and warns about a missing or doubled lane; other la
 
 ## Reviews: audit, QC evidence and findings
 
+See the [per-project Spec & TDD gate and QC revisions](docs/spec-tdd.md). Existing projects are opt-in; new projects enable the gate by default.
+
 Bug Police and QC record each run as a **review** of the ticket's `repoBranch` (migration `0006`): kind `audit` or `qc`, verdict `pass` or `fail`, the commit reviewed, a summary, test evidence (Markdown: commands, CI output, AC checklist) and a list of findings (severity, title, `file:line`, detail, evidence). Reviews are append-only, so every round stays visible in the ticket's **Review** tab.
 
 `cadence_add_review` (or `POST /api/v1/tasks/:key/reviews`) applies the verdict, so the bots do not set these labels or statuses themselves:

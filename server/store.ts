@@ -2,6 +2,8 @@ import crypto from 'node:crypto';
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import type {
   ActivityEvent,
+  AcceptanceResult,
+  TddEvidence,
   AgentCliKind,
   AgentRun,
   AgentRunMeta,
@@ -36,6 +38,7 @@ export type TokenScope = AgentCliKind | 'n8n' | 'all';
 export interface TaskPatch {
   title?: string;
   description?: string;
+  specRevision?: number;
   status?: TaskStatus;
   priority?: TaskPriority;
   type?: TaskType;
@@ -85,6 +88,9 @@ export interface ReviewInput {
   summary: string;
   evidence: string;
   findings: FindingInput[];
+  acceptance: AcceptanceResult[];
+  tdd?: TddEvidence;
+  specRevision: number;
 }
 
 const ACTIVITY_LIMIT = 300;
@@ -129,6 +135,7 @@ const toProject = (r: Row): Project => ({
   name: r.name,
   description: r.description ?? '',
   repoPath: r.repo_path ?? '',
+  specGate: r.spec_gate === true,
   createdAt: r.created_at,
   ...(r.release_requested_at ? { releaseRequestedAt: r.release_requested_at } : {}),
   ...(r.archived_at ? { archivedAt: r.archived_at } : {}),
@@ -199,6 +206,7 @@ const toTask = (r: Row): Task => ({
   repoBranch: r.repo_branch ?? '',
   prUrl: r.pr_url ?? '',
   pipelineState: r.pipeline_state,
+  specRevision: r.spec_revision ?? 1,
   ...(r.last_agent_run ? { lastAgentRun: r.last_agent_run } : {}),
   ...(r.found_in_task_id ? { foundInTaskId: r.found_in_task_id } : {}),
   ...(r.parent_id ? { parentId: r.parent_id } : {}),
@@ -224,6 +232,7 @@ const fromTask = (t: Task): Row => ({
   repo_branch: t.repoBranch,
   pr_url: t.prUrl,
   pipeline_state: t.pipelineState,
+  spec_revision: t.specRevision ?? 1,
   last_agent_run: t.lastAgentRun ?? null,
   found_in_task_id: t.foundInTaskId ?? null,
   parent_id: t.parentId ?? null,
@@ -263,6 +272,9 @@ const toReview = (r: Row): TaskReview => ({
   summary: r.summary ?? '',
   evidence: r.evidence ?? '',
   createdAt: r.created_at,
+  specRevision: r.spec_revision ?? 1,
+  acceptance: Array.isArray(r.acceptance) ? r.acceptance : [],
+  ...(r.tdd ? { tdd: r.tdd } : {}),
   findings: ((r.review_findings ?? []) as Row[])
     .slice()
     .sort((a, b) => (a.position ?? 0) - (b.position ?? 0))
@@ -382,6 +394,7 @@ function taskPatchToRow(patch: TaskPatch): Row {
   if (patch.title !== undefined) row.title = patch.title;
   if (patch.description !== undefined) row.description = patch.description;
   if (patch.status !== undefined) row.status = patch.status;
+  if (patch.specRevision !== undefined) row.spec_revision = patch.specRevision;
   if (patch.priority !== undefined) row.priority = patch.priority;
   if (patch.type !== undefined) row.type = patch.type;
   if (patch.storyPoints !== undefined) row.story_points = patch.storyPoints;
@@ -402,6 +415,7 @@ function taskPatchToRow(patch: TaskPatch): Row {
 function must(result: { data: unknown; error: { message: string; code?: string } | null }, what: string): any {
   if (result.error) {
     // 23505 = unique_violation
+    if (result.error.code === '40001') throw new StoreError(`${what}: ${result.error.message}`, 409);
     if (result.error.code === '23505') throw new StoreError(`${what}: already exists.`, 409);
     throw new StoreError(`${what}: ${result.error.message}`);
   }
@@ -467,6 +481,7 @@ export class WorkspaceStore {
         key: seed.project.key,
         name: seed.project.name,
         description: seed.project.description,
+        spec_gate: seed.project.specGate,
         next_issue_number: seed.nextIssueNumber,
         created_at: seed.project.createdAt,
       }),
@@ -529,11 +544,12 @@ export class WorkspaceStore {
     return toProject(row);
   }
 
-  public async updateProject(id: string, patch: { name?: string; description?: string; repoPath?: string }): Promise<Project | null> {
+  public async updateProject(id: string, patch: { name?: string; description?: string; repoPath?: string; specGate?: boolean }): Promise<Project | null> {
     const row: Row = {};
     if (patch.name !== undefined) row.name = patch.name;
     if (patch.description !== undefined) row.description = patch.description;
     if (patch.repoPath !== undefined) row.repo_path = patch.repoPath;
+    if (patch.specGate !== undefined) row.spec_gate = patch.specGate;
     if (Object.keys(row).length === 0) return this.findProject(id);
     const rows = must(await this.db.from('projects').update(row).eq('id', id).select('*'), 'Update project');
     return rows[0] ? toProject(rows[0]) : null;
@@ -688,7 +704,7 @@ export class WorkspaceStore {
     return toTask(row);
   }
 
-  public async updateTask(id: string, patch: TaskPatch, previous?: Task): Promise<Task | null> {
+  public async updateTask(id: string, patch: TaskPatch, previous?: Task, compareVersion = false): Promise<Task | null> {
     const row = taskPatchToRow(patch);
     const nowIso = new Date().toISOString();
     row.updated_at = nowIso;
@@ -705,7 +721,10 @@ export class WorkspaceStore {
       row.completed_at =
         patch.epicState === 'done' ? (previous?.epicState === 'done' ? previous.completedAt : nowIso) : null;
     }
-    const rows = must(await this.db.from('tasks').update(row).eq('id', id).select('*'), 'Update task');
+    let query = this.db.from('tasks').update(row).eq('id', id);
+    if (compareVersion && previous) query = query.eq('spec_revision', previous.specRevision ?? 1).eq('updated_at', previous.updatedAt);
+    const rows = must(await query.select('*'), 'Update task');
+    if (compareVersion && rows.length === 0) throw new StoreError('Ticket changed; reload it and retry.', 409);
     return rows[0] ? toTask(rows[0]) : null;
   }
 
@@ -895,6 +914,9 @@ export class WorkspaceStore {
         branch: input.branch,
         summary: input.summary,
         evidence: input.evidence,
+        spec_revision: input.specRevision,
+        acceptance: input.acceptance,
+        tdd: input.tdd ?? null,
       }),
       'Record review'
     );

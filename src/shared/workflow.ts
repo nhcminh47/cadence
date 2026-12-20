@@ -369,6 +369,7 @@ export const LABELS: readonly LabelDef[] = [
   { id: 'sla-breach', group: 'gate', description: 'Docker Security finding past its 14-day SLA' },
 
   // cadence-run reads this id from the task's labels.
+  { id: 'tdd-exempt', group: 'mode', description: 'Docs or configuration that do not require a test-first commit' },
   { id: 'orchestrate', group: 'mode', description: 'Large task: the main agent delegates independent parts to subagents on a cheaper model' },
 ];
 

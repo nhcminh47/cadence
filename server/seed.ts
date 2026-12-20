@@ -522,6 +522,7 @@ export function createSeedData(): SeedData {
       name: 'Core Platform',
       description: 'Sprint board, agent pipelines and velocity tracking for the Cadence platform.',
       repoPath: '',
+      specGate: false, // Illustrative demo tickets predate the enforced format.
       createdAt: iso(24 * 50),
     },
     nextIssueNumber: 115,

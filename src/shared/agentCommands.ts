@@ -37,6 +37,9 @@ export function buildAgentPrompt(
       ? 'The Tech Lead returned this ticket for a merge conflict. First identify its sprint via Cadence and the corresponding sprint-<N> branch. Merge origin/sprint-<N> into your task branch, resolve conflicts preserving both changes, and verify the sprint tip is an ancestor of HEAD. Do not rewrite history or push to the sprint branch. Avoid reimplementing completed work. Report any unresolved conflict.'
       : '',
     findingsPrompt(openFindings),
+    !task.labels.includes('tdd-exempt') && /##\s+TDD\b/i.test(task.description)
+      ? `Write a failing test first, commit only its test changes with subject ${clean(task.key)} red: <what the test checks>, then implement and run the same test at HEAD. Map each AC id to its test.`
+      : '',
     REWORK_CHECKLIST,
   ].filter(Boolean);
   return parts.join(' ');
