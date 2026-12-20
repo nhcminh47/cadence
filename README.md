@@ -245,6 +245,18 @@ Every agent run is recorded in the `agent_runs` table and shown in **Agent Usage
 - **Agent Usage** shows runs and success rate, tokens, reported cost and run time for 7, 30 or 90 days. It also has tokens per day by CLI, a table per CLI, usage per task, and the latest runs, and exports the runs as CSV. It updates live.
 - `GET /api/v1/runs` (query: `project`, `task`, `agentCli`, `limit`) and the MCP tool `cadence_list_agent_runs` return the runs with totals.
 
+### Workflow phase and attempt
+
+Agent Usage can filter and group new runs by Spec, Plan, Implement, Rework, Review and Merge.
+The Supabase claim records a Dev run's phase and attempt. Open review findings or the
+`merge-conflict` label mark a claim as rework. Earlier Dev telemetry remains unclassified;
+older bot telemetry is backfilled from its role. The API and MCP accept a `phase` filter.
+
+Apply the Supabase migrations before deploying this version. Reimport the updated
+`n8n-workflow.json` to forward the claim's workflow run ID back to Cadence. Older workflows
+that omitted the ID still work. Verify a disposable database with
+`psql <connection> -f scripts/check-agent-run-phases.sql`.
+
 ## MCP server
 
 The dashboard also serves an [MCP](https://modelcontextprotocol.io) server at `/mcp` (Streamable HTTP, stateless), so agents such as Claude Code, Codex or n8n's MCP Client node can read and enter data. It uses the same Agent API Token as `/api/v1`: create one in **Agent & n8n Pipelines**, or set `AGENT_API_TOKEN`.

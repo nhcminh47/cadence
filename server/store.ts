@@ -7,6 +7,7 @@ import type {
   AgentRunMeta,
   ApiTokenPublic,
   BotRole,
+  RunPhase,
   EpicState,
   FindingSeverity,
   FindingState,
@@ -317,6 +318,8 @@ const toAgentRun = (r: Row): AgentRun => {
     numTurns: optNumber(r.num_turns),
     orchestrated: r.orchestrated === true ? true : undefined,
     agentAccount: r.agent_account ?? undefined,
+    phase: r.phase ?? undefined,
+    attempt: optNumber(r.attempt),
   };
   for (const [key, value] of Object.entries(optional)) {
     if (value !== undefined) (run as unknown as Record<string, unknown>)[key] = value;
@@ -348,6 +351,8 @@ const fromAgentRun = (a: AgentRun): Row => ({
   num_turns: a.numTurns ?? null,
   orchestrated: a.orchestrated === true,
   agent_account: a.agentAccount ?? null,
+  phase: a.phase ?? null,
+  attempt: a.attempt ?? null,
 });
 
 const fromActivity = (a: ActivityEvent): Row => ({
@@ -852,13 +857,14 @@ export class WorkspaceStore {
     return rows[0] ? toAgentRun(rows[0]) : run;
   }
 
-  public async listAgentRuns(options: { projectId?: string; taskRef?: string; botRole?: BotRole; kind?: 'task' | 'bot'; limit?: number } = {}): Promise<AgentRun[]> {
+  public async listAgentRuns(options: { projectId?: string; taskRef?: string; botRole?: BotRole; kind?: 'task' | 'bot'; phase?: RunPhase; limit?: number } = {}): Promise<AgentRun[]> {
     let query = this.db
       .from('agent_runs')
       .select('*')
       .order('finished_at', { ascending: false })
       .limit(Math.min(Math.max(options.limit ?? AGENT_RUN_LIMIT, 1), AGENT_RUN_LIMIT));
     if (options.projectId) query = query.eq('project_id', options.projectId);
+    if (options.phase) query = query.eq('phase', options.phase);
     if (options.taskRef) {
       if (!REF_PATTERN.test(options.taskRef)) return [];
       query = query.or(`task_id.eq.${options.taskRef.toLowerCase()},task_key.eq.${options.taskRef.toUpperCase()}`);

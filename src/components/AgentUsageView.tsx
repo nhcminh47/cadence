@@ -4,8 +4,8 @@ import { Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxi
 import type { NameType, ValueType } from 'recharts/types/component/DefaultTooltipContent';
 import { workspaceApi } from '../lib/api.ts';
 import { formatWhen } from './AgentAccountsView.tsx';
-import type { AgentCapacity, AgentCliKind, AgentRun, BotRole, Task } from '../shared/types.ts';
-import { BOT_ROLE_LABELS } from '../shared/workflow.ts';
+import type { AgentCapacity, AgentCliKind, AgentRun, BotRole, RunPhase, Task } from '../shared/types.ts';
+import { BOT_ROLE_LABELS, RUN_PHASES, RUN_PHASE_LABELS, isRunPhase } from '../shared/workflow.ts';
 import {
   AGENT_CLIS,
   AGENT_CLI_COLORS,
@@ -42,6 +42,15 @@ const RANGES = [
   { id: 90, label: '90 days' },
 ] as const;
 type RangeDays = (typeof RANGES)[number]['id'];
+
+/** Runs recorded before phases were tracked have none. */
+type PhaseKey = RunPhase | 'unknown';
+const PHASE_KEYS: readonly PhaseKey[] = [...RUN_PHASES.map((p) => p.id), 'unknown'];
+const phaseLabel = (key: PhaseKey) => (key === 'unknown' ? 'Not tracked' : RUN_PHASE_LABELS[key]);
+const PHASE_DESCRIPTIONS: Record<PhaseKey, string> = {
+  ...(Object.fromEntries(RUN_PHASES.map((p) => [p.id, p.description])) as Record<RunPhase, string>),
+  unknown: 'Dev runs recorded before phases were tracked.',
+};
 
 // Status colors are reserved for outcomes and always ship with an icon and a text label.
 const STATUS_GOOD = '#0aac23';
@@ -131,6 +140,7 @@ function CapacityPanel() {
 export function AgentUsageView({ runs, tasks, darkMode, onSelectTask }: AgentUsageViewProps) {
   const [rangeDays, setRangeDays] = useState<RangeDays>(30);
   const [scope, setScope] = useState<RunScope>('all');
+  const [phase, setPhase] = useState<PhaseKey | 'all'>('all');
   const mode = darkMode ? 'dark' : 'light';
   const surface = darkMode ? '#0f172a' : '#ffffff';
   const gridStroke = darkMode ? '#1e293b' : '#e2e8f0';
@@ -144,10 +154,12 @@ export function AgentUsageView({ runs, tasks, darkMode, onSelectTask }: AgentUsa
   }, [runs, rangeDays]);
 
   const filteredRuns = useMemo(() => {
-    if (scope === 'task') return inRange.filter((r) => !r.botRole);
-    if (scope === 'bot') return inRange.filter((r) => Boolean(r.botRole));
-    return inRange;
-  }, [inRange, scope]);
+    let list = inRange;
+    if (scope === 'task') list = list.filter((r) => !r.botRole);
+    if (scope === 'bot') list = list.filter((r) => Boolean(r.botRole));
+    if (phase !== 'all') list = list.filter((r) => (r.phase ?? 'unknown') === phase);
+    return list;
+  }, [inRange, scope, phase]);
 
   const totals = useMemo(() => totalsOf(filteredRuns), [filteredRuns]);
 
@@ -174,6 +186,20 @@ export function AgentUsageView({ runs, tasks, darkMode, onSelectTask }: AgentUsa
     }
     return [...rows.values()];
   }, [filteredRuns, rangeDays]);
+
+  const byPhase = useMemo(() => {
+    const map = new Map<PhaseKey, UsageTotals>(PHASE_KEYS.map((k) => [k, emptyTotals()]));
+    for (const run of filteredRuns) addRun(map.get(run.phase ?? 'unknown')!, run);
+    return PHASE_KEYS.map((key) => ({ key, totals: map.get(key)! })).filter((e) => e.totals.runs > 0);
+  }, [filteredRuns]);
+
+  const reworkShare = useMemo(() => {
+    const rework = byPhase.find((e) => e.key === 'rework')?.totals;
+    const devTokens = byPhase
+      .filter((e) => e.key === 'implement' || e.key === 'rework')
+      .reduce((sum, e) => sum + e.totals.totalTokens, 0);
+    return rework && devTokens > 0 ? Math.round((rework.totalTokens / devTokens) * 100) : null;
+  }, [byPhase]);
 
   const byBot = useMemo(() => {
     const map = new Map<BotRole, { role: BotRole; totals: UsageTotals; last: AgentRun }>();
@@ -213,6 +239,8 @@ export function AgentUsageView({ runs, tasks, darkMode, onSelectTask }: AgentUsa
       'Finished at',
       'Source',
       'Bot role',
+      'Phase',
+      'Attempt',
       'Task',
       'Agent CLI',
       'Outcome',
@@ -238,6 +266,8 @@ export function AgentUsageView({ runs, tasks, darkMode, onSelectTask }: AgentUsa
         r.finishedAt,
         r.botRole ? 'bot' : 'task',
         r.botRole ?? '',
+        r.phase ?? '',
+        r.attempt,
         r.taskKey,
         r.agentCli,
         r.outcome,
@@ -259,7 +289,7 @@ export function AgentUsageView({ runs, tasks, darkMode, onSelectTask }: AgentUsa
     const url = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8;' }));
     const link = document.createElement('a');
     link.href = url;
-    link.download = `cadence-agent-runs-${scope}-${rangeDays}d.csv`;
+    link.download = `cadence-agent-runs-${scope}${phase === 'all' ? '' : `-${phase}`}-${rangeDays}d.csv`;
     link.click();
     URL.revokeObjectURL(url);
   }
@@ -323,6 +353,21 @@ export function AgentUsageView({ runs, tasks, darkMode, onSelectTask }: AgentUsa
               </button>
             ))}
           </div>
+          <label className="inline-flex items-center gap-2 text-xs text-slate-600 dark:text-slate-400">
+            Phase
+            <select
+              value={phase}
+              onChange={(e) => setPhase(isRunPhase(e.target.value) || e.target.value === 'unknown' ? (e.target.value as PhaseKey) : 'all')}
+              className="rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-xs font-medium text-slate-800 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+            >
+              <option value="all">All phases</option>
+              {PHASE_KEYS.map((key) => (
+                <option key={key} value={key}>
+                  {phaseLabel(key)}
+                </option>
+              ))}
+            </select>
+          </label>
           <div
             role="radiogroup"
             aria-label="Time range"
@@ -522,6 +567,64 @@ export function AgentUsageView({ runs, tasks, darkMode, onSelectTask }: AgentUsa
         </div>
       </section>
 
+      {/* Per-phase usage */}
+      <section className="overflow-hidden rounded-lg border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
+        <div className="border-b border-slate-200 px-5 py-4 dark:border-slate-800">
+          <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">Usage by phase</h2>
+          <p className="text-xs text-slate-500 dark:text-slate-400">
+            Where the tokens go, from spec to merge
+            {reworkShare !== null ? ` · rework is ${reworkShare}% of Dev tokens` : ''}
+          </p>
+        </div>
+        {byPhase.length === 0 ? (
+          <p className="px-5 py-6 text-xs text-slate-500 dark:text-slate-400">No agent runs in this range.</p>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-sm">
+              <thead>
+                <tr className="border-b border-slate-200 bg-slate-50/70 text-xs font-medium text-slate-500 dark:border-slate-800 dark:bg-slate-950/40 dark:text-slate-400">
+                  <th className="px-5 py-3">Phase</th>
+                  <th className="px-5 py-3 text-right">Runs</th>
+                  <th className="px-5 py-3 text-right">Agent time</th>
+                  <th className="px-5 py-3 text-right">Tokens</th>
+                  <th className="px-5 py-3 text-right">Share of tokens</th>
+                  <th className="px-5 py-3 text-right">Cost</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
+                {byPhase.map(({ key, totals: t }) => {
+                  const share = totals.totalTokens > 0 ? Math.round((t.totalTokens / totals.totalTokens) * 100) : null;
+                  return (
+                    <tr key={key}>
+                      <td className="px-5 py-3">
+                        <div className="text-sm font-medium text-slate-900 dark:text-slate-100">{phaseLabel(key)}</div>
+                        <div className="text-xs text-slate-500 dark:text-slate-400">{PHASE_DESCRIPTIONS[key]}</div>
+                      </td>
+                      <td className="px-5 py-3 text-right font-mono text-xs tabular-nums text-slate-700 dark:text-slate-300">
+                        {t.runs}
+                        {t.failed > 0 ? ` (${t.failed} failed)` : ''}
+                      </td>
+                      <td className="px-5 py-3 text-right font-mono text-xs tabular-nums text-slate-700 dark:text-slate-300">
+                        {t.timedRuns > 0 ? formatDuration(t.durationMs) : '—'}
+                      </td>
+                      <td className="px-5 py-3 text-right font-mono text-xs font-semibold tabular-nums text-slate-900 dark:text-slate-100">
+                        {tokensCell(t)}
+                      </td>
+                      <td className="px-5 py-3 text-right font-mono text-xs tabular-nums text-slate-700 dark:text-slate-300">
+                        {t.tokenReportedRuns > 0 && share !== null ? `${share}%` : '—'}
+                      </td>
+                      <td className="px-5 py-3 text-right font-mono text-xs tabular-nums text-slate-700 dark:text-slate-300">
+                        {costCell(t)}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
+
       {/* Per-bot usage */}
       {scope !== 'task' && (
         <section className="overflow-hidden rounded-lg border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
@@ -676,6 +779,7 @@ export function AgentUsageView({ runs, tasks, darkMode, onSelectTask }: AgentUsa
                 <tr className="border-b border-slate-200 bg-slate-50/70 text-xs font-medium text-slate-500 dark:border-slate-800 dark:bg-slate-950/40 dark:text-slate-400">
                   <th className="px-5 py-3">Finished</th>
                   <th className="px-5 py-3">Task / Bot</th>
+                  <th className="px-5 py-3">Phase</th>
                   <th className="px-5 py-3">Agent CLI</th>
                   <th className="px-5 py-3">Outcome</th>
                   <th className="px-5 py-3 text-right">Run time</th>
@@ -711,6 +815,10 @@ export function AgentUsageView({ runs, tasks, darkMode, onSelectTask }: AgentUsa
                       ) : (
                         run.taskKey
                       )}
+                    </td>
+                    <td className="whitespace-nowrap px-5 py-2.5 text-slate-700 dark:text-slate-300">
+                      {run.phase ? RUN_PHASE_LABELS[run.phase] : '—'}
+                      {run.attempt ? <span className="ml-1 font-mono text-slate-500 dark:text-slate-400">#{run.attempt}</span> : null}
                     </td>
                     <td className="whitespace-nowrap px-5 py-2.5 text-slate-700 dark:text-slate-300">
                       <span className="inline-flex items-center gap-1.5">

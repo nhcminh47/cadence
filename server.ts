@@ -59,6 +59,9 @@ import {
   sprintStoryBranch,
   epicProgress,
   isBotRole,
+  isRunPhase,
+  phaseForRole,
+  RUN_PHASE_IDS,
   isDelivered,
   isEpicState,
   epicMoveBlocker,
@@ -1280,6 +1283,9 @@ async function startServer() {
         summary: summary || existing.lastAgentRun?.summary,
         exitCode: typeof req.body?.exitCode === 'number' ? req.body.exitCode : existing.lastAgentRun?.exitCode,
         workflowRunId: sanitizeString(req.body?.workflowRunId, 60) || existing.lastAgentRun?.workflowRunId,
+        ...(!req.body?.workflowRunId || req.body.workflowRunId === existing.lastAgentRun?.workflowRunId
+          ? { phase: existing.lastAgentRun?.phase, attempt: existing.lastAgentRun?.attempt }
+          : {}),
       };
     }
 
@@ -1482,10 +1488,15 @@ async function startServer() {
     const summary = sanitizeString(req.body?.summary, 600);
     const prUrl = sanitizeSafeUrl(req.body?.prUrl);
     const repoBranch = sanitizeString(req.body?.repoBranch, 100);
-    const workflowRunId =
-      sanitizeString(req.body?.workflowRunId, 60) ||
-      existing.lastAgentRun?.workflowRunId ||
-      `n8n-${crypto.randomUUID().slice(0, 6)}`;
+    const reportedRunId = sanitizeString(req.body?.workflowRunId, 60);
+    const activeRun = ['claimed', 'running'].includes(existing.pipelineState) ? existing.lastAgentRun : undefined;
+    if (event !== 'assign' && reportedRunId && activeRun?.workflowRunId && reportedRunId !== activeRun.workflowRunId) {
+      throw new HttpError(409, 'Runner event does not match the active claim.');
+    }
+    const workflowRunId = reportedRunId || activeRun?.workflowRunId || `n8n-${crypto.randomUUID().slice(0, 6)}`;
+    const claimMeta = event !== 'assign' && activeRun?.workflowRunId === workflowRunId && activeRun?.attempt
+      ? { phase: activeRun.phase, attempt: activeRun.attempt }
+      : {};
 
     // cadence-run's line when codex and agy are both out of quota and it started no CLI (exit 75).
     const quotaSkipped = event === 'failed' && req.body?.exitCode === 75 && /No agent quota available/.test(summary);
@@ -1536,6 +1547,7 @@ async function startServer() {
           exitCode: typeof req.body?.exitCode === 'number' ? req.body.exitCode : event === 'failed' ? 1 : 0,
           workflowRunId,
           ...(usage ? { usage } : {}),
+          ...claimMeta,
         },
       },
       existing
@@ -1563,6 +1575,7 @@ async function startServer() {
         outcome: event === 'complete' ? 'succeeded' : 'failed',
         exitCode,
         workflowRunId,
+        ...claimMeta,
         ...(repoBranch ? { branch: repoBranch } : {}),
         ...(startedAt ? { startedAt } : {}),
         finishedAt,
@@ -1955,12 +1968,14 @@ async function startServer() {
     const taskRef = typeof req.query.task === 'string' ? req.query.task.trim() : undefined;
     const botRole = isBotRole(req.query.botRole) ? req.query.botRole : undefined;
     const kind = req.query.kind === 'task' || req.query.kind === 'bot' ? req.query.kind : undefined;
+    const phase = isRunPhase(req.query.phase) ? req.query.phase : undefined;
     const limit = Number(req.query.limit);
     let runs = await store.listAgentRuns({
       projectId: project?.id,
       taskRef,
       botRole,
       kind,
+      phase,
       limit: Number.isFinite(limit) && limit > 0 ? limit : 200,
     });
     if (typeof req.query.agentCli === 'string' && VALID_AGENTS.has(req.query.agentCli as AgentCliKind)) {
@@ -1981,6 +1996,17 @@ async function startServer() {
         costReportedRuns: runs.filter((r) => r.costUsd !== undefined).length,
         durationMs: sum((r) => r.durationMs),
       },
+      byPhase: [...RUN_PHASE_IDS, 'unknown' as const].flatMap((id) => {
+        const group = runs.filter((run) => (run.phase ?? 'unknown') === id);
+        const sumGroup = (pick: (run: (typeof runs)[number]) => number | undefined) =>
+          group.reduce((total, run) => total + (pick(run) ?? 0), 0);
+        return group.length ? [{
+          phase: id, runs: group.length, failed: group.filter((r) => r.outcome === 'failed').length,
+          totalTokens: sumGroup((r) => r.totalTokens),
+          costUsd: Math.round(sumGroup((r) => r.costUsd) * 1e6) / 1e6,
+          durationMs: sumGroup((r) => r.durationMs),
+        }] : [];
+      }),
       runs,
     });
   }));
@@ -2008,6 +2034,7 @@ async function startServer() {
       taskId: null,
       taskKey: `bot:${botRole}`,
       botRole,
+      phase: phaseForRole(botRole),
       agentCli,
       outcome,
       exitCode,

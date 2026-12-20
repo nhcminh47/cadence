@@ -1,4 +1,4 @@
-import type { AgentCapacity, AgentCliKind, BotRole, EpicState, Task, TaskStatus } from './types.ts';
+import type { AgentCapacity, AgentCliKind, BotRole, EpicState, RunPhase, Task, TaskStatus } from './types.ts';
 
 /**
  * The delivery workflow: seven statuses, one per hand-off between the automations
@@ -99,6 +99,40 @@ export const BOT_ROLE_LABELS = Object.fromEntries(BOT_ROLES.map((r) => [r.id, r.
   BotRole,
   string
 >;
+
+/**
+ * The phase each agent run serves, for usage telemetry (agent_runs.phase): what the delivery of a
+ * ticket costs from spec to merge, and how much of it is rework. A role bot's phase follows its role;
+ * a Dev run is implement, or rework when it was claimed with open review findings or a merge conflict.
+ * A new phase also needs a schema migration: agent_runs.phase has a CHECK list.
+ */
+export const RUN_PHASES: readonly { id: RunPhase; label: string; description: string }[] = [
+  { id: 'spec', label: 'Spec', description: 'PO and BA: epics, stories, acceptance criteria.' },
+  { id: 'plan', label: 'Plan', description: 'SM: sprint planning and dispatch.' },
+  { id: 'implement', label: 'Implement', description: "A ticket's first Dev run, and retries with no review findings." },
+  { id: 'rework', label: 'Rework', description: 'Dev runs fixing open review findings or a merge conflict.' },
+  { id: 'review', label: 'Review', description: 'Bug Police audits and QC runs.' },
+  { id: 'merge', label: 'Merge', description: 'Tech Lead: merge into the sprint branch.' },
+];
+
+export const RUN_PHASE_IDS = RUN_PHASES.map((p) => p.id) as [RunPhase, ...RunPhase[]];
+
+export const RUN_PHASE_LABELS = Object.fromEntries(RUN_PHASES.map((p) => [p.id, p.label])) as Record<RunPhase, string>;
+
+const ROLE_PHASE: Record<BotRole, RunPhase> = {
+  po: 'spec',
+  ba: 'spec',
+  sm: 'plan',
+  'bug-police': 'review',
+  qc: 'review',
+  'tech-lead': 'merge',
+};
+
+export const phaseForRole = (role: BotRole): RunPhase => ROLE_PHASE[role];
+
+export function isRunPhase(value: unknown): value is RunPhase {
+  return typeof value === 'string' && (RUN_PHASE_IDS as string[]).includes(value);
+}
 
 export function isBotRole(value: unknown): value is BotRole {
   return typeof value === 'string' && (BOT_ROLE_IDS as string[]).includes(value);
